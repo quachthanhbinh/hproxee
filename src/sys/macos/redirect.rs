@@ -8,7 +8,7 @@ use crate::dns;
 use crate::engine::{Flow, Level, Reply, Shared, spawn_accept};
 use crate::proxy::{Host, Target};
 use crate::rules::{Decision, file_name};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
@@ -82,13 +82,18 @@ impl State {
 
     fn apply(&self, sh: &Shared) -> Result<()> {
         let h = self.helper().context("not redirecting")?;
-        let p = self.ports.lock().unwrap().context("not redirecting")?;
+        // Kept locked, so that the last rules loaded are always those of the current profile.
+        let ports = self.ports.lock().unwrap();
+        let p = ports.context("not redirecting")?;
         let c = sh.compiled();
         // pf cannot tell programs apart: these two hold for all of them, but only while
         // something is proxied at all.
         let proxied = |a: &Action| !matches!(a, Action::Direct);
         let any = proxied(&c.profile.default_action)
             || c.profile.rules.iter().any(|r| r.enabled && proxied(&r.action));
+        // Such a rule needs the DNS answers, or the connection would silently go elsewhere.
+        let by_name =
+            c.profile.rules.iter().any(|r| r.enabled && proxied(&r.action) && !r.hosts.is_empty());
         let s = &c.profile.settings;
         h.ask(&Request::Apply(Rules {
             tcp4: p.tcp4,
@@ -96,7 +101,7 @@ impl State {
             v6: p.v6,
             block_quic: any && s.block_quic,
             block_ipv6: any && s.refuse_ipv6,
-            private_dns: s.dns_via_proxy,
+            private_dns: s.dns_via_proxy || by_name,
         }))?;
         Ok(())
     }
@@ -176,6 +181,21 @@ async fn listen(home: IpAddr) -> io::Result<(TcpListener, UdpSocket)> {
 }
 
 impl Shared {
+    /// A network card that came later, such as a VPN, is missing in the rules. Connecting to its
+    /// address would only lead back to us, so renew the rules and let the program try again.
+    async fn leads_back(self: &Arc<Self>, to: SocketAddr) -> bool {
+        if !super::is_own(to.ip()) {
+            return false;
+        }
+        self.log(Level::Debug, format!("relay: {to} is this Mac, renewing the rules"));
+        let sh = self.clone();
+        let renewed = tokio::task::spawn_blocking(move || sh.redirect.apply(&sh)).await;
+        if let Ok(Err(e)) = renewed {
+            self.log(Level::Error, format!("cannot renew the redirection rules: {e:#}"));
+        }
+        true
+    }
+
     async fn on_relay(self: Arc<Self>, client: TcpStream) {
         let (Ok(peer), Ok(relay)) = (client.peer_addr(), client.local_addr()) else { return };
         let refuse = |c: TcpStream| drop(c.set_zero_linger());
@@ -190,14 +210,10 @@ impl Shared {
                 return refuse(client);
             }
         };
-        let sh = self.clone();
-        if super::is_own(to.ip()) {
-            // A network card that came later, such as a VPN, is missing in the rules. Connecting
-            // would only lead back to us.
-            self.log(Level::Debug, format!("relay: {to} is this Mac, renewing the rules"));
-            let _ = tokio::task::spawn_blocking(move || sh.redirect.apply(&sh)).await;
+        if self.leads_back(to).await {
             return refuse(client);
         }
+        let sh = self.clone();
         let exempt = tokio::task::spawn_blocking(move || pid != 0 && sh.is_exempt(pid)).await;
         let decision = if exempt.unwrap_or(false) {
             Decision { rule: "Local proxy program".into(), action: Action::Direct }
@@ -242,10 +258,13 @@ async fn serve_dns(sh: Arc<Shared>, sock: UdpSocket) {
     }
 }
 
-async fn forward_dns(sh: &Shared, sock: &UdpSocket, peer: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
+async fn forward_dns(sh: &Arc<Shared>, sock: &UdpSocket, peer: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
     let relay = sock.local_addr()?;
     let (a, _) = sh.redirect.ask(Request::DnsServer { peer, relay }).await?;
     let server = a.address.context("unknown server")?;
+    if sh.leads_back(server).await {
+        bail!("{server} is this Mac");
+    }
     let up = sh.redirect.udp(server.ip()).await?;
     up.connect(server).await?;
     up.send(query).await?;

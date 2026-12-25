@@ -25,7 +25,7 @@ pub struct Rules {
     pub v6: Option<(u16, u16)>,
     pub block_quic: bool,
     pub block_ipv6: bool,
-    /// Names are resolved by the proxy.
+    /// Every DNS query has to pass through hproxee.
     pub private_dns: bool,
 }
 
@@ -67,8 +67,8 @@ impl Rules {
         if self.v6.is_none() {
             block.push(format!("block return {out} inet6 proto udp from any to {v6} port 53 {foreign}"));
         }
-        // Routers often offer DNS at a link-local address. Names that only the proxy should see
-        // must not go there; the system then asks its other servers.
+        // Routers often offer DNS at a link-local address, which we cannot redirect. Refused
+        // there, the system asks its other servers.
         if self.private_dns {
             block.push(format!(
                 "block return {out} inet6 proto {{ tcp, udp }} from any to fe80::/10 port 53 {foreign}"

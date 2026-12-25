@@ -132,13 +132,13 @@ fn programs_are_redirected_and_released() {
     assert_loads("http://example.com/");
     assert_eq!(up.shared.connections().len(), count);
 
-    // Placeholder addresses: the proxy gets the name.
+    // Placeholder addresses: the proxy gets the name. It cannot resolve that here, because its
+    // own queries are answered with placeholders as well; a real proxy is on another computer.
     p.settings.dns_via_proxy = true;
     p.settings.refuse_ipv6 = false;
     let mut run = Running::start(&save(&p));
     let r = curl("http://example.com/");
-    assert!(r.starts_with("200 198.1"), "{r}");
-    assert!(seen("example.com:80"));
+    assert!(r.contains(" 198.1") && seen("example.com:80"), "{r}");
 
     // A made-up IPv6 network behind a made-up router, so this works without IPv6 internet. The
     // proxy cannot reach it, but must have been asked to.
