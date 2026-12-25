@@ -30,6 +30,7 @@ pub(super) enum Request {
     Apply(Rules),
     /// Forget cached DNS answers, so no app keeps a placeholder IP (or skips getting one).
     FlushDns,
+    RestartDns,
     /// Where a connection to the relay was going and which program made it.
     Connection { peer: SocketAddr, relay: SocketAddr },
     /// The server that a redirected DNS query was sent to.
@@ -290,6 +291,7 @@ fn handle(filter: &Filter, r: Request) -> Result<(Answer, Option<OwnedFd>)> {
     match r {
         Request::Apply(rules) => pf::apply(&rules)?,
         Request::FlushDns => flush_dns(),
+        Request::RestartDns => restart_dns(),
         Request::Connection { peer, relay } => {
             let to = filter.destination(peer, relay, false)?;
             a.address = Some(to);
@@ -314,6 +316,17 @@ fn handle(filter: &Filter, r: Request) -> Result<(Answer, Option<OwnedFd>)> {
         Request::Stop => {}
     }
     Ok((a, None))
+}
+
+/// Makes the system forget its encrypted connections to DNS servers as well. Otherwise
+/// it takes ten seconds or more to give up on them, and no program can look up names meanwhile.
+/// macOS starts it again at once.
+fn restart_dns() {
+    let _ = Command::new("/usr/bin/killall")
+        .args(["-TERM", "mDNSResponder"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn flush_dns() {

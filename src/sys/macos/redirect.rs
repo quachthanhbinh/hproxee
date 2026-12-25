@@ -83,7 +83,8 @@ impl State {
         }
     }
 
-    fn apply(&self, sh: &Shared) -> Result<()> {
+    /// Returns whether the DNS cache is empty now.
+    fn apply(&self, sh: &Shared) -> Result<bool> {
         let h = self.helper().context("not redirecting")?;
         // Kept locked, so that the last rules loaded are always those of the current profile.
         let ports = self.ports.lock().unwrap();
@@ -108,19 +109,20 @@ impl State {
             private_dns,
         }))?;
         // The system may still remember answers that it got elsewhere.
-        if private_dns && !self.private_dns.load(Ordering::Relaxed) {
+        let forget = private_dns && !self.private_dns.load(Ordering::Relaxed);
+        if forget {
             // The new rules do not end encrypted DNS that already runs through us.
             sh.connections().iter().filter(|c| file_name(&c.app) == "mDNSResponder").for_each(|c| c.close());
-            h.ask(&Request::FlushDns)?;
+            h.ask(&Request::RestartDns)?;
         }
         self.private_dns.store(private_dns, Ordering::Relaxed);
-        Ok(())
+        Ok(forget)
     }
 
     /// Another profile is in use.
     pub fn profile_changed(&self, sh: &Shared, dns_changed: bool) -> Result<()> {
-        self.apply(sh)?;
-        if dns_changed {
+        let forgotten = self.apply(sh)?;
+        if dns_changed && !forgotten {
             self.helper().context("not redirecting")?.ask(&Request::FlushDns)?;
         }
         Ok(())

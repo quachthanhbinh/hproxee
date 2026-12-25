@@ -69,7 +69,7 @@ pf cannot tell programs apart, which makes some things different from Windows:
 - A blocked program sees its connection open and close at once, instead of being refused.
 - Blocking QUIC and using only IPv4 hold for every program while hproxee redirects, unless all your rules are Direct.
 - TCP connections to link-local IPv6 addresses (`fe80::`) are never redirected. DNS servers at such addresses are refused while a rule uses host names or DNS goes through the proxy; macOS then asks its other DNS servers.
-- While a rule uses host names or DNS goes through the proxy, macOS is kept from using encrypted DNS, which it otherwise does by itself with servers such as `8.8.8.8`. The first lookups after **Start** can then take a few seconds. If a configuration profile demands encrypted DNS, names cannot be looked up in this case.
+- While a rule uses host names or DNS goes through the proxy, macOS is kept from using encrypted DNS, which it otherwise does by itself with servers such as `8.8.8.8`. For this, **Start** restarts the DNS service of macOS, which can briefly interrupt AirDrop and AirPlay. If a configuration profile demands encrypted DNS, names cannot be looked up in this case.
 
 ## Is it safe?
 
