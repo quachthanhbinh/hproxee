@@ -4,6 +4,9 @@ on:
   push:
     branches: ['**']
   pull_request:
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

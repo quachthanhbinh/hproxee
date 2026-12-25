@@ -1,9 +1,9 @@
 # Collects the licenses of the Rust packages built into hproxee; most require a copy of their text.
-param([Parameter(Mandatory)][string]$OutFile, [string]$Cargo = 'cargo')
+param([Parameter(Mandatory)][string]$OutFile, [string]$Cargo = 'cargo', [string]$Platform = 'x86_64-pc-windows-msvc')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$json = & $Cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc --manifest-path "$root\Cargo.toml"
+$json = & $Cargo metadata --format-version 1 --locked --filter-platform $Platform --manifest-path "$root\Cargo.toml"
 if ($LASTEXITCODE) { throw 'cargo metadata failed' }
 $meta = ($json -join "`n") | ConvertFrom-Json
 $used = @{}; $meta.resolve.nodes | ForEach-Object { $used[$_.id] = $true }

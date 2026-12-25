@@ -108,17 +108,20 @@ fn run(p: Profile, only: bool) -> Result<()> {
         }
         engine.shared.clear_log();
     };
-    rt.block_on(async {
+    let failure = rt.block_on(async {
         let stop = tokio::signal::ctrl_c();
         tokio::pin!(stop);
         loop {
             tokio::select! {
-                _ = &mut stop => break,
+                _ = &mut stop => return None,
                 _ = tokio::time::sleep(Duration::from_millis(200)) => print(),
+            }
+            if let Some(why) = engine.failure() {
+                return Some(why);
             }
         }
     });
     engine.stop();
     print();
-    Ok(())
+    failure.map_or(Ok(()), |why| bail!(why))
 }

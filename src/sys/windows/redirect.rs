@@ -111,6 +111,11 @@ impl Redirect {
         Ok(Self { divert, thread })
     }
 
+    /// The driver does not end on its own.
+    pub fn failure(&self) -> Option<&'static str> {
+        None
+    }
+
     pub fn stop(self) {
         // Relayed connections were just reset; let those packets be translated first.
         std::thread::sleep(Duration::from_millis(200));

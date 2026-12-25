@@ -564,6 +564,16 @@ impl Engine {
     pub fn is_running(&self) -> bool {
         self.running.lock().unwrap().is_some()
     }
+    /// Stops when redirection has broken down, and returns the reason. To be called regularly:
+    /// programs connect without a proxy from that moment on, and the user has to know.
+    pub fn failure(&self) -> Option<&'static str> {
+        let running = self.running.lock().unwrap();
+        let why = running.as_ref()?.redirect.as_ref()?.failure()?;
+        drop(running);
+        self.shared.log(Level::Error, why);
+        self.stop();
+        Some(why)
+    }
     pub fn is_transparent(&self) -> bool {
         self.shared.diverting.load(Relaxed)
     }

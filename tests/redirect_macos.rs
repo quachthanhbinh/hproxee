@@ -156,7 +156,28 @@ fn programs_are_redirected_and_released() {
     sudo(&["ifconfig", nic, "inet6", "fd68:7072::1", "-alias"]);
     assert!(seen("[fd68:7072::2]:80"), "{r}");
 
+    // DNS over a link-local address, as many routers offer it, gets placeholders too.
+    let dig = Command::new("dig")
+        .args(["+short", "+time=3", "+tries=1", &format!("@fe80::7072%{nic}"), "leak.example.com"])
+        .output()
+        .unwrap();
+    let dig = String::from_utf8_lossy(&dig.stdout).into_owned();
+    assert!(dig.starts_with("198.1"), "{dig}");
+
+    // Without its helper hproxee must not pretend that programs still use the proxy.
+    sudo(&["pkill", "-TERM", "-f", "hproxee-cli helper"]);
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = run.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "still running without its helper");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(!status.success() && !our_rules());
+
     // The normal way out.
+    let mut run = Running::start(&save(&p));
     run.end("-INT");
     assert!(!our_rules());
     assert_loads("http://example.com/");

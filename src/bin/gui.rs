@@ -1005,6 +1005,10 @@ impl eframe::App for App {
         if self.requests.toggle.swap(false, Relaxed) {
             self.toggle(ctx);
         }
+        if let Some(why) = self.engine.failure() {
+            self.error = Some(why.into());
+            show_window(ctx);
+        }
         let running = self.engine.is_running();
         let Some(tray) = &mut self.tray else { return };
         tray.show_state(running);

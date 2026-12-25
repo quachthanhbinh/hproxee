@@ -44,7 +44,8 @@ impl Rules {
             ));
             let via = format!("pass {out} route-to (lo0 {home}) {inet}");
             filter.push(format!("{via} proto tcp from any to {to} {foreign} flags S/SA keep state"));
-            filter.push(format!("{via} proto udp from any to {to} port 53 {foreign} keep state"));
+            // Routers often offer DNS at a link-local address, and names must not leak there.
+            filter.push(format!("{via} proto udp from any to any port 53 {foreign} keep state"));
         };
         // A link-local address means nothing without its network card, which pf does not tell us.
         let v6 = "! fe80::/10";

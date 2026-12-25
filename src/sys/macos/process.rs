@@ -221,7 +221,12 @@ mod tests {
         let first = lock(&path);
         assert!(first.is_some() && lock(&path).is_none());
         drop(first);
-        assert!(lock(&path).is_some());
+        // A program that another test starts right now may hold a copy for a moment.
+        let free = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            lock(&path).is_some()
+        });
+        assert!(free);
         let _ = std::fs::remove_file(path);
     }
 }

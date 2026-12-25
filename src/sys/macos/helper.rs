@@ -4,7 +4,8 @@
 //!
 //! hproxee listens on a socket in the user's private temporary folder and the helper connects
 //! to it. When that connection ends, for whatever reason, the helper removes its rules and
-//! ends, so a crash of hproxee cannot leave the Mac without a network.
+//! ends, so a crash of hproxee cannot leave the Mac without a network. The other way round,
+//! hproxee stops with an error when the helper ends, because nothing is redirected any more.
 use super::pf::{self, Filter, Rules};
 use super::process;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -201,6 +202,11 @@ impl Helper {
             Some(e) => Err(anyhow!(e)),
             None => Ok((a, fd)),
         }
+    }
+
+    /// False once the helper ended or stopped answering; its rules are gone then.
+    pub fn is_alive(&self) -> bool {
+        matches!(self.process.lock().unwrap().try_wait(), Ok(None))
     }
 
     /// Returns when the rules are gone.
