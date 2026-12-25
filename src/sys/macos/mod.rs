@@ -25,10 +25,16 @@ pub(crate) fn variable(name: &str) -> Option<OsString> {
     if !name.eq_ignore_ascii_case("ComputerName") {
         return std::env::var_os(name);
     }
-    let mut buf = [0 as libc::c_char; 256];
-    // SAFETY: one byte is kept for the terminating zero.
-    let ok = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len() - 1) } == 0;
-    ok.then(|| unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned().into())
+    // Not gethostname: that name can come from the network, which must not get a say in the rules.
+    let o = std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output();
+    own_name(&String::from_utf8(o.ok()?.stdout).ok()?).map(Into::into)
+}
+
+/// The name under which this Mac is reached, unless it could mean anything else in a rule.
+fn own_name(label: &str) -> Option<String> {
+    let label = label.trim();
+    let plain = label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    (plain && !label.is_empty()).then(|| format!("{label}.local"))
 }
 
 pub(crate) fn local_time() -> String {
@@ -89,4 +95,17 @@ fn network_cards() -> Vec<String> {
 /// Whether this is an address of this Mac.
 fn is_own(ip: IpAddr) -> bool {
     addresses().iter().any(|(_, a)| *a == Some(ip))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::own_name;
+
+    #[test]
+    fn own_name_is_only_a_name() {
+        assert_eq!(own_name("Annas-Mac\n").as_deref(), Some("Annas-Mac.local"));
+        for bad in ["", "*", "example.com", "a; *", "a b", "%HOME%"] {
+            assert_eq!(own_name(bad), None, "{bad}");
+        }
+    }
 }
