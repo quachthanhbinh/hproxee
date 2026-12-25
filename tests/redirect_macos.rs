@@ -153,7 +153,12 @@ fn programs_are_redirected_and_released() {
         sudo(&[&["route", "-n", what], &net[..]].concat())
     };
     sudo(&["ifconfig", nic, "inet6", "fd68:7072::1", "prefixlen", "64", "alias"]);
-    std::thread::sleep(Duration::from_secs(2)); // duplicate address detection
+    // Until duplicate address detection is over, the address is not used.
+    let t = Instant::now();
+    while sudo(&["ifconfig", nic]).contains("tentative") {
+        assert!(t.elapsed() < Duration::from_secs(10), "the address is not ready");
+        std::thread::sleep(Duration::from_millis(200));
+    }
     route("add");
     let r = curl("http://[2001:db8::1]/");
     route("delete");
