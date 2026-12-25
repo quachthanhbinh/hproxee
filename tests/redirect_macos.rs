@@ -1,0 +1,158 @@
+//! Redirects this Mac for real, so it needs administrator rights and is not run by default:
+//!   cargo build && sudo -v && cargo test --test redirect_macos -- --ignored --nocapture
+#![cfg(target_os = "macos")]
+use hproxee::config::*;
+use hproxee::engine::{Engine, Mode};
+use std::io::{BufRead, BufReader};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+struct Running(Child);
+impl Running {
+    fn start(profile: &Path) -> Self {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_hproxee-cli"))
+            .args(["run", "--profile"])
+            .arg(profile)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(c.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().contains("Running.")), "did not start");
+        std::thread::spawn(move || lines.for_each(|l| println!("    {}", l.unwrap())));
+        Self(c)
+    }
+    fn end(&mut self, signal: &str) {
+        let _ = Command::new("kill").args([signal, &self.0.id().to_string()]).status();
+        let _ = self.0.wait();
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.end("-INT");
+    }
+}
+
+fn curl(url: &str) -> String {
+    let args = ["-sS", "-m", "10", "-o", "/dev/null", "-w", "%{http_code} %{remote_ip}", url];
+    let o = Command::new("/usr/bin/curl").args(args).output().unwrap();
+    String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned()
+}
+
+fn sudo(args: &[&str]) -> String {
+    let o = Command::new("sudo").arg("-n").args(args).output().unwrap();
+    String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned()
+}
+
+fn our_rules() -> bool {
+    sudo(&["pfctl", "-a", "com.apple/hproxee", "-s", "rules"]).contains("group")
+}
+
+fn save(p: &Profile) -> PathBuf {
+    let f = std::env::temp_dir().join(format!("hproxee-redirect-{}.json", std::process::id()));
+    p.save(&f).unwrap();
+    f
+}
+
+#[test]
+#[ignore = "redirects this Mac; needs sudo"]
+fn programs_are_redirected_and_released() {
+    // The proxy is this very process, so connections made here count as those of a local proxy
+    // program. Everything that should be redirected is done by curl.
+    let port = free_port();
+    let mut up = Profile { default_action: Action::Direct, ..Default::default() };
+    up.settings.local_port = port;
+    let up = Engine::new(up).unwrap();
+    up.start(Mode::ListenerOnly).unwrap();
+    let seen = |t: &str| up.shared.connections().iter().any(|c| c.target == t);
+
+    let rule = |name: &str, applications: &str, ports: &str, action| Rule {
+        name: name.into(),
+        applications: applications.into(),
+        ports: ports.into(),
+        action,
+        ..Default::default()
+    };
+    let mut p = Profile::default();
+    p.proxies.push(ProxyServer {
+        name: "up".into(),
+        protocol: Protocol::Socks5,
+        host: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    });
+    p.rules.push(rule("blocked", "curl", "81", Action::Block));
+    p.rules.push(rule("curl", "curl", "", Action::Proxy("up".into())));
+
+    // Names are learned from DNS answers; the proxy gets the address.
+    let mut run = Running::start(&save(&p));
+    assert!(our_rules());
+    assert!(curl("http://example.com/").starts_with("200 "));
+    let first = &up.shared.connections()[0].target;
+    assert!(first.ends_with(":80") && first.parse::<SocketAddr>().is_ok(), "{first}");
+
+    // Another program goes out directly, through the relay.
+    let count = up.shared.connections().len();
+    let nc = Command::new("/usr/bin/nc").args(["-z", "-w", "5", "example.com", "80"]).status();
+    assert!(nc.unwrap().success());
+    assert_eq!(up.shared.connections().len(), count);
+
+    let t = Instant::now();
+    assert!(!curl("http://example.com:81/").starts_with("200"));
+    assert!(t.elapsed() < Duration::from_secs(5) && !seen("example.com:81"));
+
+    // QUIC is refused at once, so browsers use TCP.
+    let u = UdpSocket::bind("0.0.0.0:0").unwrap();
+    u.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    u.connect("1.1.1.1:443").unwrap();
+    let _ = u.send(b"x");
+    let e = u.recv(&mut [0; 9]).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+
+    // Killed without a chance to clean up: the helper gives the network back.
+    run.end("-KILL");
+    let t = Instant::now();
+    while our_rules() {
+        assert!(t.elapsed() < Duration::from_secs(10), "rules were left behind");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let count = up.shared.connections().len();
+    assert!(curl("http://example.com/").starts_with("200 "));
+    assert_eq!(up.shared.connections().len(), count);
+
+    // Placeholder addresses: the proxy gets the name.
+    p.settings.dns_via_proxy = true;
+    p.settings.refuse_ipv6 = false;
+    let mut run = Running::start(&save(&p));
+    let r = curl("http://example.com/");
+    assert!(r.starts_with("200 198.1"), "{r}");
+    assert!(seen("example.com:80"));
+
+    // A neighbour on a made-up IPv6 network, so this works without IPv6 internet. The proxy
+    // cannot reach it, but must have been asked to.
+    let nic = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "route -n get 1.1.1.1 | awk '/interface:/{print $2}'"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let nic = nic.trim();
+    sudo(&["ifconfig", nic, "inet6", "fd68:7072::1", "prefixlen", "64", "alias"]);
+    std::thread::sleep(Duration::from_secs(2)); // duplicate address detection
+    let r = curl("http://[fd68:7072::2]/");
+    sudo(&["ifconfig", nic, "inet6", "fd68:7072::1", "-alias"]);
+    assert!(seen("[fd68:7072::2]:80"), "{r}");
+
+    // The normal way out.
+    run.end("-INT");
+    assert!(!our_rules());
+    assert!(curl("http://example.com/").starts_with("200 "));
+    assert!(TcpStream::connect("example.com:80").is_ok());
+}

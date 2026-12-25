@@ -150,6 +150,24 @@ impl Shared {
 
     // ---- decisions ----
 
+    /// Our own answer to a DNS query, or None when the real server has to answer it.
+    pub(crate) fn placeholder_answer(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let c = self.compiled();
+        if !c.profile.settings.dns_via_proxy {
+            return None;
+        }
+        let q = dns::parse_query(query)?;
+        if c.dns_excluded(&q.name) {
+            return None;
+        }
+        let ip = match q.qtype {
+            dns::A => Some(self.dns.fake_for(&q.name)),
+            dns::AAAA | dns::HTTPS => None,
+            _ => return None,
+        };
+        Some(dns::answer(query, &q, ip))
+    }
+
     pub(crate) fn decide(&self, app: &str, dst: SocketAddr) -> Decision {
         let name = self.dns.name_of(dst.ip());
         let ip = (!dns::is_fake(dst.ip())).then_some(dst.ip());

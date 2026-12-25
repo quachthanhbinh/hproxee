@@ -139,21 +139,13 @@ impl Shared {
     }
 
     fn on_dns(&self, p: &[u8], i: &packet::Info) -> Verdict {
-        let c = self.compiled();
-        if !c.profile.settings.dns_via_proxy || self.dns.is_own_port(i.src.port()) {
+        if self.dns.is_own_port(i.src.port()) {
             return Verdict::Pass;
         }
-        let body = packet::udp_payload(p, i);
-        let Some(q) = dns::parse_query(body) else { return Verdict::Pass };
-        if c.dns_excluded(&q.name) {
-            return Verdict::Pass;
+        match self.placeholder_answer(packet::udp_payload(p, i)) {
+            Some(answer) => Verdict::Reply(packet::make_udp_reply(p, i, &answer)),
+            None => Verdict::Pass,
         }
-        let ip = match q.qtype {
-            dns::A => Some(self.dns.fake_for(&q.name)),
-            dns::AAAA | dns::HTTPS => None,
-            _ => return Verdict::Pass,
-        };
-        Verdict::Reply(packet::make_udp_reply(p, i, &dns::answer(body, &q, ip)))
     }
 
     fn on_quic(&self, i: &packet::Info) -> Verdict {

@@ -10,8 +10,6 @@ mod packet;
 pub mod process;
 pub(crate) mod redirect;
 
-pub(crate) const PATH_SEPARATOR: char = '\\';
-
 pub(crate) fn data_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(PathBuf::from)
 }

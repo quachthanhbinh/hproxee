@@ -7,12 +7,19 @@ use hproxee::{STORE, autostart, process, rules::file_name};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const RED: Color32 = Color32::from_rgb(225, 90, 80);
 const GREEN: Color32 = Color32::from_rgb(70, 175, 95);
+const MAC: bool = cfg!(target_os = "macos");
+const APPS_HINT: &str = if MAC {
+    "Any - e.g. curl; /Applications/Slack.app/*"
+} else {
+    "Any - e.g. chrome.exe; C:\\Games\\*"
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -53,6 +60,27 @@ fn show_window(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+/// A click on the Dock icon brings back a minimized window, but not a hidden one.
+fn hide_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(if MAC {
+        egui::ViewportCommand::Minimized(true)
+    } else {
+        egui::ViewportCommand::Visible(false)
+    });
+}
+
+/// What to write in a rule for a program that the user picks.
+fn pick_program() -> Option<String> {
+    if MAC {
+        // An app is a folder, and often a helper inside it makes the connections.
+        let f = rfd::FileDialog::new().set_directory("/Applications").pick_file()?;
+        let f = f.to_string_lossy();
+        return Some(if f.ends_with(".app") { format!("{f}/*") } else { f.into_owned() });
+    }
+    let f = rfd::FileDialog::new().add_filter("Programs", &["exe"]).pick_file()?;
+    Some(f.file_name()?.to_string_lossy().into_owned())
+}
+
 impl Tray {
     fn new(ctx: &egui::Context, requests: &Arc<TrayRequests>) -> anyhow::Result<Self> {
         let open = MenuItem::new("Open hproxee", true, None);
@@ -65,6 +93,7 @@ impl Tray {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left, button_state: MouseButtonState::Up, ..
             } = e
+                && !MAC
             {
                 show_window(&c);
             }
@@ -72,7 +101,7 @@ impl Tray {
         let i = icon();
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
+            .with_menu_on_left_click(MAC)
             .with_icon(tray_icon::Icon::from_rgba(i.rgba, i.width, i.height)?)
             .build()?;
         let (c, r) = (ctx.clone(), requests.clone());
@@ -104,7 +133,9 @@ impl Tray {
 type CheckResult = Arc<Mutex<Option<(bool, String)>>>;
 
 struct App {
-    engine: Engine,
+    engine: Arc<Engine>,
+    /// macOS asks for the password meanwhile, which must not freeze the window.
+    starting: Option<JoinHandle<anyhow::Result<()>>>,
     profile: Profile,
     path: PathBuf,
     tab: Tab,
@@ -119,7 +150,7 @@ struct App {
     requests: Arc<TrayRequests>,
     /// Start hidden; cleared once done.
     hide: bool,
-    /// Whether hproxee starts with Windows; read when the settings are first shown.
+    /// Whether hproxee starts with the system; read when the settings are first shown.
     autostart: Option<bool>,
     /// None when Windows has no taskbar; closing the window then ends the program.
     tray: Option<Tray>,
@@ -176,7 +207,8 @@ impl App {
             hide: autostart && tray.is_some(),
             autostart: None,
             tray,
-            engine,
+            engine: Arc::new(engine),
+            starting: None,
             settings: profile.settings.clone(),
             profile,
             path,
@@ -219,14 +251,26 @@ impl App {
     }
 
     fn start(&mut self, mode: Mode) {
-        if let Err(e) = self.engine.start(mode) {
+        if MAC && mode == Mode::Transparent {
+            let engine = self.engine.clone();
+            self.starting = Some(std::thread::spawn(move || engine.start(mode)));
+        } else {
+            let result = self.engine.start(mode);
+            self.started(result);
+        }
+    }
+
+    fn started(&mut self, result: anyhow::Result<()>) {
+        if let Err(e) = result {
             self.error = Some(format!("Cannot start: {e:#}"));
         }
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if self.engine.is_running() {
+            if self.starting.is_some() {
+                ui.add_enabled(false, egui::Button::new("Starting..."));
+            } else if self.engine.is_running() {
                 if ui.button("Stop").clicked() {
                     self.engine.stop();
                 }
@@ -234,17 +278,23 @@ impl App {
                 if ui.button("Start").clicked() {
                     self.start(Mode::ListenerOnly);
                 }
-            } else if process::is_elevated() {
+            } else if !MAC && process::is_elevated() {
                 if ui.button("Start").clicked() {
                     self.start(Mode::Transparent);
                 }
             } else {
+                #[cfg(windows)]
                 let b = ui.button("Start as administrator");
+                #[cfg(windows)]
                 if b.on_hover_text("Redirecting other programs needs administrator rights").clicked()
                     && process::relaunch_elevated()
                 {
                     self.requests.quit.store(true, Relaxed);
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                #[cfg(target_os = "macos")]
+                if ui.button("Start").on_hover_text("macOS will ask for your password").clicked() {
+                    self.start(Mode::Transparent);
                 }
                 let b = ui.button("Listener only");
                 if b.on_hover_text("Only open the local SOCKS/HTTP proxy").clicked() {
@@ -319,7 +369,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.active_only, "Active only");
             if !STORE {
-                ui.weak("Direct connections go out untouched and appear only in the log.");
+                ui.weak(if MAC {
+                    "Direct connections appear here too: macOS sends every connection through hproxee."
+                } else {
+                    "Direct connections go out untouched and appear only in the log."
+                });
             }
         });
         if STORE {
@@ -528,21 +582,27 @@ impl App {
         }
     }
 
-    /// Kept by Windows and not in the profile, so it applies at once.
+    /// Kept by the system and not in the profile, so it applies at once.
     fn startup_settings(&mut self, ui: &mut Ui) {
         let mut on = *self.autostart.get_or_insert_with(autostart::is_on);
-        let (elevated, protected) = (process::is_elevated(), autostart::is_protected());
+        let (allowed, installed) = (MAC || process::is_elevated(), autostart::is_installed());
         ui.heading("Startup");
-        let text = "Start with Windows and redirect at once";
-        if ui.add_enabled(elevated && protected, egui::Checkbox::new(&mut on, text)).changed() {
+        let text = if MAC { "Start at login and redirect at once" } else { "Start with Windows and redirect at once" };
+        if ui.add_enabled(allowed && installed, egui::Checkbox::new(&mut on, text)).changed() {
             if let Err(e) = autostart::set(on) {
                 self.error = Some(format!("{e:#}"));
             }
             self.autostart = None;
         }
-        ui.weak(if !protected {
+        ui.weak(if MAC {
+            if installed {
+                "Opens in the menu bar when you sign in. macOS asks for your password each time."
+            } else {
+                "Move hproxee to the Applications folder first."
+            }
+        } else if !installed {
             "Only for a copy set up with the installer."
-        } else if !elevated {
+        } else if !allowed {
             "To change this, press \"Start as administrator\" first."
         } else {
             "Starts next to the clock when you sign in, without asking for administrator rights."
@@ -579,8 +639,16 @@ impl App {
         ui.weak("Uses the same rules. Takes effect at the next start.");
         ui.separator();
         ui.heading("Window");
-        ui.checkbox(&mut s.close_to_tray, "Keep running next to the clock when the window is closed");
-        ui.weak("To end the program, right-click its icon there and choose Exit.");
+        ui.checkbox(&mut s.close_to_tray, if MAC {
+            "Keep running in the menu bar when the window is closed"
+        } else {
+            "Keep running next to the clock when the window is closed"
+        });
+        ui.weak(if MAC {
+            "To end the program, click its icon there and choose Exit."
+        } else {
+            "To end the program, right-click its icon there and choose Exit."
+        });
         ui.separator();
         ui.heading("Log");
         ui.checkbox(&mut s.verbose, "Verbose");
@@ -716,16 +784,15 @@ impl App {
                 }
                 Editor::Rule(_, r) => {
                     field(ui, "Name", &mut r.name, "");
-                    field(ui, "Applications", &mut r.applications, "Any - e.g. chrome.exe; C:\\Games\\*");
+                    field(ui, "Applications", &mut r.applications, APPS_HINT);
                     ui.label("");
                     if ui.button("Browse...").clicked()
-                        && let Some(f) =
-                            rfd::FileDialog::new().add_filter("Programs", &["exe"]).pick_file()
+                        && let Some(f) = pick_program()
                     {
                         if !r.applications.trim().is_empty() {
                             r.applications += "; ";
                         }
-                        r.applications += &f.file_name().unwrap_or_default().to_string_lossy();
+                        r.applications += &f;
                     }
                     ui.end_row();
                     field(ui, "Target hosts", &mut r.hosts, "Any - e.g. *.site.com; 10.0.0.0/8; 1.1.1.1-1.1.1.9");
@@ -849,7 +916,7 @@ fn about(ui: &mut Ui, logo: &egui::TextureHandle) {
         ui.strong("GitHub");
         link(ui, env!("CARGO_PKG_REPOSITORY"), env!("CARGO_PKG_REPOSITORY"));
         ui.end_row();
-        if !STORE {
+        if !STORE && !MAC {
             ui.strong("Uses");
             let text = "WinDivert 2.2.2 by basil00 (LGPLv3 or GPLv2)";
             link(ui, text, "https://github.com/basil00/WinDivert");
@@ -869,10 +936,24 @@ fn interception_settings(ui: &mut Ui, s: &mut Settings) {
         ui.label("Always use system DNS for");
         ui.add(TextEdit::singleline(&mut s.dns_exclude).desired_width(400.0));
     });
-    ui.checkbox(&mut s.block_quic, "Block QUIC (UDP 443) for proxied traffic");
+    ui.checkbox(&mut s.block_quic, if MAC {
+        "Block QUIC (UDP 443)"
+    } else {
+        "Block QUIC (UDP 443) for proxied traffic"
+    });
     ui.weak("Only TCP can be proxied. Blocking QUIC makes browsers use TCP instead of going around the proxy.");
-    ui.checkbox(&mut s.refuse_ipv6, "Use only IPv4 for proxied traffic");
+    ui.checkbox(&mut s.refuse_ipv6, if MAC {
+        "Use only IPv4"
+    } else {
+        "Use only IPv4 for proxied traffic"
+    });
     ui.weak("Turn off only if your proxy can reach IPv6 addresses. Most SSH tunnels cannot.");
+    if MAC {
+        ui.weak(
+            "On macOS both options apply to every program while redirecting, \
+             unless all rules are Direct.",
+        );
+    }
     ui.separator();
 }
 
@@ -890,11 +971,14 @@ fn action_combo(ui: &mut Ui, id: &str, a: &mut Action, p: &Profile) {
 impl App {
     /// Start in the best mode this copy can use, or show the window when it cannot start.
     fn toggle(&mut self, ctx: &egui::Context) {
+        if self.starting.is_some() {
+            return;
+        }
         if self.engine.is_running() {
             self.engine.stop();
         } else if STORE {
             self.start(Mode::ListenerOnly);
-        } else if process::is_elevated() {
+        } else if MAC || process::is_elevated() {
             self.start(Mode::Transparent);
         } else {
             self.error = Some("Press \"Start as administrator\" to redirect programs.".into());
@@ -909,7 +993,14 @@ impl eframe::App for App {
     /// Also runs while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if std::mem::take(&mut self.hide) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            hide_window(ctx);
+        }
+        if let Some(t) = self.starting.take_if(|t| t.is_finished()) {
+            let result = t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")));
+            self.started(result);
+            if self.error.is_some() {
+                show_window(ctx);
+            }
         }
         if self.requests.toggle.swap(false, Relaxed) {
             self.toggle(ctx);
@@ -922,7 +1013,7 @@ impl eframe::App for App {
             && !self.requests.quit.load(Relaxed)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            hide_window(ctx);
         }
     }
 
@@ -955,13 +1046,18 @@ impl eframe::App for App {
     }
 }
 
-/// egui's own font lacks some Vietnamese letters; Segoe UI has them all.
+/// egui's own font lacks some Vietnamese letters; Segoe UI and Arial have them all.
 fn use_system_font(ctx: &egui::Context) {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    if let Ok(data) = std::fs::read(format!(r"{root}\Fonts\segoeui.ttf")) {
+    let file = if MAC {
+        "/System/Library/Fonts/Supplemental/Arial.ttf".into()
+    } else {
+        format!(r"{root}\Fonts\segoeui.ttf")
+    };
+    if let Ok(data) = std::fs::read(file) {
         let mut f = egui::FontDefinitions::default();
-        f.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(data)));
-        f.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe".into());
+        f.font_data.insert("system".into(), Arc::new(egui::FontData::from_owned(data)));
+        f.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "system".into());
         ctx.set_fonts(f);
     }
 }
@@ -975,7 +1071,11 @@ fn icon() -> egui::IconData {
 
 fn main() {
     let has = |arg| std::env::args().any(|a| a == arg);
-    let (restarted, autostart) = (has(process::RESTARTED), has(autostart::ARGUMENT));
+    #[cfg(windows)]
+    let restarted = has(process::RESTARTED);
+    #[cfg(target_os = "macos")]
+    let restarted = false;
+    let autostart = has(autostart::ARGUMENT);
     let patience = Duration::from_secs(if restarted { 10 } else { 0 });
     if !process::claim_single_instance("hproxee-window", patience) {
         if autostart {
@@ -983,10 +1083,12 @@ fn main() {
         }
         rfd::MessageDialog::new()
             .set_title("hproxee")
-            .set_description(
+            .set_description(if MAC {
+                "hproxee is already running. Look for its icon in the menu bar."
+            } else {
                 "hproxee is already running. Look for its icon next to the clock; \
-                 it may be behind the ^ arrow.",
-            )
+                 it may be behind the ^ arrow."
+            })
             .show();
         return;
     }

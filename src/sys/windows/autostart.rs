@@ -15,7 +15,7 @@ fn program() -> Result<PathBuf> {
 
 /// Whether only administrators can replace this program. Windows would otherwise give
 /// administrator rights to whatever another program puts in its place.
-pub fn is_protected() -> bool {
+pub fn is_installed() -> bool {
     let (Ok(exe), Ok(dir)) = (std::env::current_exe(), std::env::var("ProgramFiles")) else {
         return false;
     };
@@ -41,7 +41,7 @@ pub fn set(on: bool) -> Result<()> {
         return Ok(());
     }
     ensure!(is_elevated(), "starting with Windows can only be set up by an administrator");
-    ensure!(is_protected(), "install hproxee with its installer first");
+    ensure!(is_installed(), "install hproxee with its installer first");
     let who = system_tool("whoami.exe", &["/user", "/fo", "csv", "/nh"]);
     let who = who.context("cannot find the current user")?;
     let sid = who.trim().trim_end_matches('"').rsplit('"').next().unwrap_or_default();

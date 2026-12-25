@@ -151,7 +151,7 @@ pub fn file_name(path: &str) -> &str {
 
 impl CompiledRule {
     fn matches(&self, q: &Query) -> bool {
-        let app = |p: &String| wildcard(p, if p.contains(sys::PATH_SEPARATOR) { q.app } else { file_name(q.app) });
+        let app = |p: &String| wildcard(p, if p.contains(['\\', '/']) { q.app } else { file_name(q.app) });
         let host = |h: &HostPat| match h {
             HostPat::Wild(w) => {
                 q.host.is_some_and(|n| wildcard(w, n))
@@ -234,6 +234,10 @@ mod tests {
         assert!(hit(&c, r"D:\my app.exe", None, None, 1));
         assert!(hit(&c, r"c:\games\x\y.exe", None, None, 1));
         assert!(!hit(&c, r"C:\other.exe", None, None, 1));
+        let c = one("curl; /Applications/My App.app/*", "", "");
+        assert!(hit(&c, "/usr/bin/curl", None, None, 1));
+        assert!(hit(&c, "/Applications/My App.app/Contents/MacOS/x", None, None, 1));
+        assert!(!hit(&c, "/usr/bin/My App.app", None, None, 1));
     }
 
     #[test]

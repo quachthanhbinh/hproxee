@@ -1,0 +1,25 @@
+# Tests every change on both systems. The macOS runner may use sudo, so it also redirects for real.
+name: Test
+on:
+  push:
+    branches: ['**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+      - name: Redirect this Mac
+        run: |
+          cargo build --locked
+          cargo test --locked --test redirect_macos -- --ignored --nocapture
