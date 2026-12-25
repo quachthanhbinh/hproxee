@@ -44,6 +44,11 @@ fn curl(url: &str) -> String {
     String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned()
 }
 
+fn assert_loads(url: &str) {
+    let r = curl(url);
+    assert!(r.starts_with("200 "), "{url}: {r}");
+}
+
 fn sudo(args: &[&str]) -> String {
     let o = Command::new("sudo").arg("-n").args(args).output().unwrap();
     String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned()
@@ -79,6 +84,7 @@ fn programs_are_redirected_and_released() {
         ..Default::default()
     };
     let mut p = Profile::default();
+    p.settings.verbose = true;
     p.proxies.push(ProxyServer {
         name: "up".into(),
         protocol: Protocol::Socks5,
@@ -92,7 +98,7 @@ fn programs_are_redirected_and_released() {
     // Names are learned from DNS answers; the proxy gets the address.
     let mut run = Running::start(&save(&p));
     assert!(our_rules());
-    assert!(curl("http://example.com/").starts_with("200 "));
+    assert_loads("http://example.com/");
     let first = &up.shared.connections()[0].target;
     assert!(first.ends_with(":80") && first.parse::<SocketAddr>().is_ok(), "{first}");
 
@@ -122,7 +128,7 @@ fn programs_are_redirected_and_released() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let count = up.shared.connections().len();
-    assert!(curl("http://example.com/").starts_with("200 "));
+    assert_loads("http://example.com/");
     assert_eq!(up.shared.connections().len(), count);
 
     // Placeholder addresses: the proxy gets the name.
@@ -153,6 +159,6 @@ fn programs_are_redirected_and_released() {
     // The normal way out.
     run.end("-INT");
     assert!(!our_rules());
-    assert!(curl("http://example.com/").starts_with("200 "));
+    assert_loads("http://example.com/");
     assert!(TcpStream::connect("example.com:80").is_ok());
 }
