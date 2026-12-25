@@ -318,15 +318,28 @@ fn handle(filter: &Filter, r: Request) -> Result<(Answer, Option<OwnedFd>)> {
     Ok((a, None))
 }
 
-/// Makes the system forget its encrypted connections to DNS servers as well. Otherwise
-/// it takes ten seconds or more to give up on them, and no program can look up names meanwhile.
-/// macOS starts it again at once.
+/// Makes the system forget its encrypted connections to DNS servers as well. Otherwise it takes ten
+/// seconds or more to give up on them, and no program can look up names meanwhile.
 fn restart_dns() {
+    let running = || {
+        let o = Command::new("/usr/bin/pgrep").args(["-x", "mDNSResponder"]).output();
+        o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    };
+    let old = running();
+    // A polite end takes a while, in which it still takes questions but does not answer them.
     let _ = Command::new("/usr/bin/killall")
-        .args(["-TERM", "mDNSResponder"])
+        .args(["-KILL", "mDNSResponder"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    // macOS starts it again by itself.
+    for _ in 0..60 {
+        let new = running();
+        if !new.is_empty() && new != old {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn flush_dns() {
