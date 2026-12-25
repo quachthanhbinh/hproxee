@@ -11,6 +11,7 @@ use crate::rules::{Decision, file_name};
 use anyhow::{Context, Result, bail};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -31,6 +32,8 @@ struct Ports {
 
 #[derive(Default)]
 pub(crate) struct State {
+    /// Whether the rules in force make every DNS query pass through us.
+    private_dns: AtomicBool,
     helper: RwLock<Option<Arc<Helper>>>,
     ports: Mutex<Option<Ports>>,
 }
@@ -95,14 +98,20 @@ impl State {
         let by_name =
             c.profile.rules.iter().any(|r| r.enabled && proxied(&r.action) && !r.hosts.is_empty());
         let s = &c.profile.settings;
+        let private_dns = s.dns_via_proxy || by_name;
         h.ask(&Request::Apply(Rules {
             tcp4: p.tcp4,
             dns4: p.dns4,
             v6: p.v6,
             block_quic: any && s.block_quic,
             block_ipv6: any && s.refuse_ipv6,
-            private_dns: s.dns_via_proxy || by_name,
+            private_dns,
         }))?;
+        // The system may still remember answers that it got elsewhere.
+        if private_dns && !self.private_dns.load(Ordering::Relaxed) {
+            h.ask(&Request::FlushDns)?;
+        }
+        self.private_dns.store(private_dns, Ordering::Relaxed);
         Ok(())
     }
 
