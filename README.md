@@ -68,7 +68,7 @@ pf cannot tell programs apart, which makes some things different from Windows:
 - Direct connections pass through hproxee too, and appear in the **Connections** tab.
 - A blocked program sees its connection open and close at once, instead of being refused.
 - Blocking QUIC and using only IPv4 hold for every program while hproxee redirects, unless all your rules are Direct.
-- TCP connections to link-local IPv6 addresses (`fe80::`) are never redirected.
+- TCP connections to link-local IPv6 addresses (`fe80::`) are never redirected. DNS servers at such addresses are refused while a rule uses host names or DNS goes through the proxy; macOS then asks its other DNS servers.
 
 ## Is it safe?
 

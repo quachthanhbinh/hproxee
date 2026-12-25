@@ -68,7 +68,7 @@ pf không phân biệt được chương trình, nên có vài điểm khác Win
 - Kết nối đi thẳng cũng chạy qua hproxee và hiện trong tab **Connections**.
 - Chương trình bị chặn sẽ thấy kết nối mở rồi đóng ngay, thay vì bị từ chối.
 - Chặn QUIC và chỉ dùng IPv4 áp dụng cho mọi chương trình trong lúc chuyển hướng, trừ khi mọi luật đều là Direct.
-- Kết nối TCP tới địa chỉ IPv6 link-local (`fe80::`) không bao giờ bị chuyển hướng.
+- Kết nối TCP tới địa chỉ IPv6 link-local (`fe80::`) không bao giờ bị chuyển hướng. DNS server ở địa chỉ loại này bị từ chối khi có rule theo tên miền hoặc khi DNS đi qua proxy; macOS sẽ hỏi các DNS server khác.
 
 ## Có an toàn không?
 
