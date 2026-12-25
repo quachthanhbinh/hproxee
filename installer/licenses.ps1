@@ -16,6 +16,9 @@ foreach ($p in $packages) {
     $dir = Split-Path $p.manifest_path
     $files = @(Get-ChildItem $dir -File | Where-Object { $_.Name -match '^(un)?licen[sc]e|^copying|^notice' })
     if (Test-Path "$dir/fonts") { $files += Get-ChildItem "$dir/fonts/*.txt" }
+    # Some Mac packages come without the text; these are from where they are developed.
+    $kept = "$PSScriptRoot/licenses/$(($p.repository -split '/')[-1]).txt"
+    if (-not $files -and (Test-Path $kept)) { $files = @(Get-Item $kept) }
     if (-not $files -and $p.license -notmatch 'Apache-2.0') { throw "no license text for $($p.name)" }
     foreach ($f in $files) {
         $t = [IO.File]::ReadAllText($f.FullName).Replace("`r`n", "`n").Trim()
