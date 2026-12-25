@@ -3,7 +3,7 @@ param([Parameter(Mandatory)][string]$OutFile, [string]$Cargo = 'cargo', [string]
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$json = & $Cargo metadata --format-version 1 --locked --filter-platform $Platform --manifest-path "$root\Cargo.toml"
+$json = & $Cargo metadata --format-version 1 --locked --filter-platform $Platform --manifest-path "$root/Cargo.toml"
 if ($LASTEXITCODE) { throw 'cargo metadata failed' }
 $meta = ($json -join "`n") | ConvertFrom-Json
 $used = @{}; $meta.resolve.nodes | ForEach-Object { $used[$_.id] = $true }
@@ -15,7 +15,7 @@ foreach ($p in $packages) {
     $out.Add("$($p.name) $($p.version)  [$($p.license)]  $($p.repository)")
     $dir = Split-Path $p.manifest_path
     $files = @(Get-ChildItem $dir -File | Where-Object { $_.Name -match '^(un)?licen[sc]e|^copying|^notice' })
-    if (Test-Path "$dir\fonts") { $files += Get-ChildItem "$dir\fonts\*.txt" }
+    if (Test-Path "$dir/fonts") { $files += Get-ChildItem "$dir/fonts/*.txt" }
     if (-not $files -and $p.license -notmatch 'Apache-2.0') { throw "no license text for $($p.name)" }
     foreach ($f in $files) {
         $t = [IO.File]::ReadAllText($f.FullName).Replace("`r`n", "`n").Trim()
