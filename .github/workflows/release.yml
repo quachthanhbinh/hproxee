@@ -1,4 +1,4 @@
-# Pushing a tag such as v1.2.1 builds the MSI and puts it in a draft release.
+# Pushing a tag such as v1.2.1 builds the installers and puts them in a draft release.
 name: Release
 on:
   push:
@@ -6,7 +6,23 @@ on:
 permissions:
   contents: write
 jobs:
+  dmg:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: installer/build-dmg.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dmg
+          path: release/*.dmg
+          if-no-files-found: error
   msi:
+    needs: dmg
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -18,17 +34,23 @@ jobs:
       - name: Build the MSI
         shell: powershell
         run: .\installer\build-installers.ps1 -MsiOnly
+      - uses: actions/download-artifact@v6
+        with:
+          name: dmg
+          path: release
       - name: Create the draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<'NOTES'
-          Rule-based proxy client for 64-bit Windows 10 and 11, written in Rust.
+          Rule-based proxy client for 64-bit Windows 10 and 11 and for macOS 11 or later, written in Rust.
 
-          **Install:** download the `.msi` below and open it. The installer is not code-signed, so Windows SmartScreen shows a warning: choose **More info**, then **Run anyway**.
+          **Install on Windows:** download the `.msi` below and open it. The installer is not code-signed, so Windows SmartScreen shows a warning: choose **More info**, then **Run anyway**.
 
-          **Upgrade:** exit hproxee from its icon next to the clock, then open the new `.msi`. Your profile stays.
+          **Install on macOS:** download the `.dmg`, open it and drag hproxee to Applications. The app is not signed with an Apple certificate, so macOS refuses to open it the first time: go to **System Settings > Privacy & Security** and choose **Open Anyway**.
+
+          **Upgrade:** exit hproxee from its icon next to the clock or in the menu bar, then install the new version. Your profile stays.
           NOTES
-          { echo; echo "SHA-256 of the installer: \`$(sha256sum release/*.msi | cut -d' ' -f1)\`"; } >> notes.md
-          gh release create "$GITHUB_REF_NAME" release/*.msi --draft --verify-tag --title "hproxee ${GITHUB_REF_NAME#v}" --notes-file notes.md
+          { echo; echo "SHA-256:"; echo; (cd release && sha256sum *.msi *.dmg | sed 's/^/    /'); } >> notes.md
+          gh release create "$GITHUB_REF_NAME" release/*.msi release/*.dmg --draft --verify-tag --title "hproxee ${GITHUB_REF_NAME#v}" --notes-file notes.md

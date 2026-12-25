@@ -2,7 +2,7 @@
 name = "hproxee"
 version = "1.2.1"
 edition = "2024"
-description = "Rule-based proxy client for Windows"
+description = "Rule-based proxy client for Windows and macOS"
 repository = "https://github.com/huynhhh/hproxee"
 license = "MIT"
 

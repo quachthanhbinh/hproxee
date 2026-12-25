@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/store-listing-300.png" width="96" alt="Logo hproxee">
   <h1>hproxee</h1>
-  <p><b>Phần mềm điều hướng proxy theo luật cho Windows, viết bằng Rust.</b><br>
+  <p><b>Phần mềm điều hướng proxy theo luật cho Windows và macOS, viết bằng Rust.</b><br>
   Cho bất kỳ chương trình nào đi qua proxy SOCKS hoặc HTTP, kể cả khi nó không có phần cài đặt proxy.</p>
   <p><a href="README.md">English</a> | Tiếng Việt</p>
   <img src="assets/screenshot.png" width="800" alt="Tab Rules của hproxee">
@@ -15,28 +15,31 @@
 - **DNS qua proxy**, để tên miền không bị tra từ máy của bạn.
 - **Xem trực tiếp** kết nối, băng thông và lỗi, kèm công cụ kiểm tra proxy từng bước.
 - **Chế độ proxy cục bộ:** proxy SOCKS/HTTP ở 127.0.0.1 dùng cùng bộ luật, không cần quyền admin.
-- **Chạy nền gọn gàng:** đóng cửa sổ thì app vẫn chạy, có icon cạnh đồng hồ.
-- **Khởi động cùng Windows** nếu bạn bật, không hỏi quyền admin mỗi lần đăng nhập.
+- **Chạy nền gọn gàng:** đóng cửa sổ thì app vẫn chạy, có icon cạnh đồng hồ hoặc trên thanh menu.
+- **Tự mở khi đăng nhập** nếu bạn bật. Trên Windows không hỏi quyền admin mỗi lần; macOS thì hỏi mật khẩu.
 - **Không âm thầm rò rỉ:** proxy lỗi thì kết nối báo lỗi, không tự đi thẳng trừ khi bạn cho phép.
 
 ## Cài đặt
 
-Tải file `.msi` ở [Releases](https://github.com/huynhhh/hproxee/releases). Chỉ cần Windows 10 hoặc 11 bản 64-bit, không phải cài thêm .NET hay Visual C++.
+**Windows:** tải file `.msi` ở [Releases](https://github.com/huynhhh/hproxee/releases). Chỉ cần Windows 10 hoặc 11 bản 64-bit, không phải cài thêm .NET hay Visual C++.
 
 Bộ cài chưa được ký số nên Windows SmartScreen sẽ cảnh báo. Nếu muốn, bạn có thể [tự build](#tự-build).
+
+**macOS:** tải file `.dmg`, mở ra rồi kéo hproxee vào Applications. Cần macOS 11 trở lên, chạy được trên cả Apple Silicon và Intel. App chưa được ký bằng chứng chỉ của Apple nên macOS không cho mở lần đầu: vào **System Settings > Privacy & Security** rồi chọn **Open Anyway**.
 
 ## Bắt đầu nhanh
 
 1. Tab **Proxies**: thêm proxy rồi bấm **Check**.
 2. Tab **Rules**: thêm luật, ví dụ chương trình `chrome.exe` với hành động là proxy của bạn. Mặc định mọi thứ khác đi thẳng.
-3. Bấm **Start as administrator**, rồi bấm **Start** ở cửa sổ mới.
+   Trên macOS hãy ghi `curl`, hoặc `/Applications/Slack.app/*` cho mọi thứ bên trong một app.
+3. Bấm **Start as administrator**, rồi bấm **Start** ở cửa sổ mới. Trên macOS thì bấm **Start** rồi nhập mật khẩu.
 4. Mở lại chương trình cần đi qua proxy. Kết nối đã mở từ trước không được chuyển.
 
 Đóng cửa sổ thì hproxee vẫn chạy, có icon cạnh đồng hồ. Muốn tắt hẳn thì bấm chuột phải vào icon, chọn **Exit**.
 
 Muốn hproxee chạy cùng Windows thì mở app bằng quyền admin rồi bật trong **Settings**.
 
-Có cả bản dòng lệnh, gõ `hproxee-cli` để xem các lệnh.
+Có cả bản dòng lệnh, gõ `hproxee-cli` để xem các lệnh. Trên macOS nó nằm ở `/Applications/hproxee.app/Contents/MacOS/hproxee-cli`.
 
 ## Cách hoạt động
 
@@ -50,14 +53,31 @@ hproxee bắt từng kết nối TCP mới đi ra, tìm xem chương trình nào
 
 Toàn bộ code của hproxee viết bằng Rust: giao diện ([egui](https://github.com/emilk/egui)), xử lý gói tin, giao thức proxy và phần mạng bất đồng bộ ([Tokio](https://tokio.rs)). Phần duy nhất không phải Rust là [WinDivert](https://github.com/basil00/WinDivert), vì Windows chỉ cho kernel driver đã ký chuyển hướng traffic của chương trình khác.
 
+### Trên macOS
+
+```
+chương trình ──> macOS ──> pf (bộ lọc gói tin) ──> hproxee (luật) ──┬──> proxy hoặc chuỗi ──> internet
+                                                        │           ├──> đi thẳng
+                              helper (quyền admin) <────┘           └──> chặn
+```
+
+macOS có sẵn bộ lọc gói tin pf nên không cần driver. Chỉ một helper nhỏ chạy bằng quyền admin: nó nạp luật pf, tìm xem chương trình nào tạo ra kết nối, và gỡ luật khi hproxee tắt hoặc bị treo. Nếu chính helper cũng bị tắt ngang và mạng không chạy, hãy gõ `sudo /Applications/hproxee.app/Contents/MacOS/hproxee-cli cleanup` hoặc khởi động lại máy.
+
+pf không phân biệt được chương trình, nên có vài điểm khác Windows:
+
+- Kết nối đi thẳng cũng chạy qua hproxee và hiện trong tab **Connections**.
+- Chương trình bị chặn sẽ thấy kết nối mở rồi đóng ngay, thay vì bị từ chối.
+- Chặn QUIC và chỉ dùng IPv4 áp dụng cho mọi chương trình trong lúc chuyển hướng, trừ khi mọi luật đều là Direct.
+- Kết nối TCP tới địa chỉ IPv6 link-local (`fe80::`) không bao giờ bị chuyển hướng.
+
 ## Có an toàn không?
 
 Một phần mềm xin quyền admin và chuyển hướng traffic thì đáng được hỏi câu này.
 
-- **Vì sao cần admin?** Chỉ để nạp driver và thêm một luật tường lửa. Chế độ proxy cục bộ không cần.
+- **Vì sao cần admin?** Trên Windows, chỉ để nạp driver và thêm một luật tường lửa. Trên macOS, chỉ cho helper nói ở trên. Helper là một file bên trong app, nên hãy để hproxee trong Applications và đừng nhập mật khẩu cho bản bạn không tin. Chế độ proxy cục bộ không cần quyền này.
 - **Có gửi gì về không?** Không. Không tài khoản, không thống kê, không kiểm tra cập nhật.
-- **Mật khẩu để ở đâu?** Trong file profile, được Windows mã hoá cho riêng tài khoản của bạn.
-- **Vì sao antivirus có thể cảnh báo?** Chương trình nào cũng dùng được WinDivert, kể cả chương trình xấu, nên một số antivirus đánh dấu nó. Một số game chống gian lận cũng chặn.
+- **Mật khẩu để ở đâu?** Trong file profile, được Windows mã hoá cho riêng tài khoản của bạn. Trên macOS, khoá mã hoá nằm trong Keychain.
+- **Vì sao antivirus có thể cảnh báo?** Trên Windows, chương trình nào cũng dùng được WinDivert, kể cả chương trình xấu, nên một số antivirus đánh dấu nó. Một số game chống gian lận cũng chặn.
 
 Máy chủ proxy vẫn thấy bạn kết nối tới đâu. Bản thân hproxee không mã hoá traffic.
 
@@ -66,7 +86,7 @@ Máy chủ proxy vẫn thấy bạn kết nối tới đâu. Bản thân hproxee
 - **Cần UDP qua proxy** (phần lớn game, gọi thoại). hproxee chỉ chuyển hướng TCP. QUIC bị chặn với chương trình đi proxy để trình duyệt chuyển sang TCP.
 - **Proxy cần đăng nhập NTLM hoặc Kerberos.** Chưa hỗ trợ.
 - **Cần chạy dạng Windows service**, trước khi có người đăng nhập. Chưa có.
-- **Dùng Linux hoặc macOS.** Chỉ có bản Windows.
+- **Dùng Linux.** Chỉ có bản Windows và macOS.
 
 ## Cần biết
 
@@ -86,6 +106,14 @@ cargo test                                             # không cần quyền ad
 ```
 
 `installer\build-installers.ps1` tạo file MSI và gói Microsoft Store.
+
+Trên macOS cần [Rust](https://rustup.rs) với cả hai target, và bộ công cụ dòng lệnh của Apple (`xcode-select --install`):
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+installer/build-dmg.sh   # file dmg nằm trong release/
+cargo test               # không cần quyền admin
+```
 
 ## Tác giả
 

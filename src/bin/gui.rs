@@ -1005,6 +1005,10 @@ impl eframe::App for App {
         if self.requests.toggle.swap(false, Relaxed) {
             self.toggle(ctx);
         }
+        if self.starting.is_some() || self.engine.is_running() {
+            // Keep looking while the window is hidden, when nothing else asks for it.
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         if let Some(why) = self.engine.failure() {
             self.error = Some(why.into());
             show_window(ctx);
