@@ -96,6 +96,7 @@ impl State {
             v6: p.v6,
             block_quic: any && s.block_quic,
             block_ipv6: any && s.refuse_ipv6,
+            private_dns: s.dns_via_proxy,
         }))?;
         Ok(())
     }
@@ -190,6 +191,13 @@ impl Shared {
             }
         };
         let sh = self.clone();
+        if super::is_own(to.ip()) {
+            // A network card that came later, such as a VPN, is missing in the rules. Connecting
+            // would only lead back to us.
+            self.log(Level::Debug, format!("relay: {to} is this Mac, renewing the rules"));
+            let _ = tokio::task::spawn_blocking(move || sh.redirect.apply(&sh)).await;
+            return refuse(client);
+        }
         let exempt = tokio::task::spawn_blocking(move || pid != 0 && sh.is_exempt(pid)).await;
         let decision = if exempt.unwrap_or(false) {
             Decision { rule: "Local proxy program".into(), action: Action::Direct }
@@ -234,22 +242,10 @@ async fn serve_dns(sh: Arc<Shared>, sock: UdpSocket) {
     }
 }
 
-/// The kernel keeps the network card of a link-local address inside the address.
-fn pf_scope(a: SocketAddr) -> SocketAddr {
-    let SocketAddr::V6(mut v6) = a else { return a };
-    let mut s = v6.ip().segments();
-    if v6.ip().is_unicast_link_local() && s[1] != 0 {
-        v6.set_scope_id(s[1].into());
-        s[1] = 0;
-        v6.set_ip(s.into());
-    }
-    v6.into()
-}
-
 async fn forward_dns(sh: &Shared, sock: &UdpSocket, peer: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
     let relay = sock.local_addr()?;
     let (a, _) = sh.redirect.ask(Request::DnsServer { peer, relay }).await?;
-    let server = pf_scope(a.address.context("unknown server")?);
+    let server = a.address.context("unknown server")?;
     let up = sh.redirect.udp(server.ip()).await?;
     up.connect(server).await?;
     up.send(query).await?;
@@ -260,17 +256,4 @@ async fn forward_dns(sh: &Shared, sock: &UdpSocket, peer: SocketAddr, query: &[u
     buf.truncate(n);
     sh.dns.learn(&buf);
     Ok(buf)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn link_local_servers_keep_their_network_card() {
-        let of = |a: &str| pf_scope(a.parse().unwrap()).to_string();
-        assert_eq!(of("[fe80:e::1]:53"), "[fe80::1%14]:53");
-        assert_eq!(of("[2001:db8::1]:53"), "[2001:db8::1]:53");
-        assert_eq!(of("9.9.9.9:53"), "9.9.9.9:53");
-    }
 }

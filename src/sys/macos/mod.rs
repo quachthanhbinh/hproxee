@@ -49,3 +49,44 @@ pub(crate) fn dns_servers() -> Vec<IpAddr> {
     let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     text.lines().filter_map(|l| l.strip_prefix("nameserver")?.trim().parse().ok()).collect()
 }
+
+/// Name and address, if any, of everything this Mac connects with.
+fn addresses() -> Vec<(String, Option<IpAddr>)> {
+    let mut out = vec![];
+    // SAFETY: the list is only read, and freed once. An address is as long as its family says.
+    unsafe {
+        let mut first = std::ptr::null_mut();
+        if libc::getifaddrs(&mut first) != 0 {
+            return out;
+        }
+        let mut next = first;
+        while let Some(i) = next.as_ref() {
+            let ip = i.ifa_addr.as_ref().and_then(|a| match a.sa_family as i32 {
+                libc::AF_INET => {
+                    let a = &*i.ifa_addr.cast::<libc::sockaddr_in>();
+                    Some(IpAddr::from(a.sin_addr.s_addr.to_ne_bytes()))
+                }
+                libc::AF_INET6 => {
+                    Some(IpAddr::from((*i.ifa_addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr))
+                }
+                _ => None,
+            });
+            out.push((CStr::from_ptr(i.ifa_name).to_string_lossy().into_owned(), ip));
+            next = i.ifa_next;
+        }
+        libc::freeifaddrs(first);
+    }
+    out
+}
+
+fn network_cards() -> Vec<String> {
+    let mut v: Vec<_> = addresses().into_iter().map(|(name, _)| name).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Whether this is an address of this Mac.
+fn is_own(ip: IpAddr) -> bool {
+    addresses().iter().any(|(_, a)| *a == Some(ip))
+}

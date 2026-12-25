@@ -25,49 +25,61 @@ pub struct Rules {
     pub v6: Option<(u16, u16)>,
     pub block_quic: bool,
     pub block_ipv6: bool,
+    /// Names are resolved by the proxy.
+    pub private_dns: bool,
 }
 
 impl Rules {
     /// pf cannot tell programs apart, so everything goes to the relay, which can.
-    fn text(&self) -> String {
-        // Packets to our own addresses also pass lo0, and must stay as they are.
-        let mut rdr = vec![];
-        let mut filter = vec![];
+    fn text(&self, cards: &[String]) -> String {
         let out = "out quick on ! lo0";
         let foreign = format!("group != {GROUP}");
-        let mut family = |inet: &str, home: &str, to: &str, tcp: u16, dns: u16| {
-            rdr.push(format!(
-                "rdr pass on lo0 {inet} proto tcp from any to ! (self) -> {home} port {tcp}"
-            ));
-            rdr.push(format!(
-                "rdr pass on lo0 {inet} proto udp from any to ! (self) port 53 -> {home} port {dns}"
-            ));
-            let via = format!("pass {out} route-to (lo0 {home}) {inet}");
-            filter.push(format!("{via} proto tcp from any to {to} {foreign} flags S/SA keep state"));
-            // Routers often offer DNS at a link-local address, and names must not leak there.
-            filter.push(format!("{via} proto udp from any to any port 53 {foreign} keep state"));
-        };
         // A link-local address means nothing without its network card, which pf does not tell us.
         let v6 = "! fe80::/10";
+        // Connections to this Mac itself also pass lo0, and must stay as they are. "(self)"
+        // would be shorter, but in macOS it matches nothing.
+        let mut rdr = vec![
+            "no rdr on lo0 inet from any to 127.0.0.0/8".to_string(),
+            "no rdr on lo0 inet6 from any to { ::1, fe80::/10 }".into(),
+        ];
+        for c in cards {
+            rdr.push(format!("no rdr on lo0 inet from any to ({c})"));
+            rdr.push(format!("no rdr on lo0 inet6 from any to ({c})"));
+        }
         let mut block = vec![];
-        if self.block_ipv6 {
+        let mut pass = vec![];
+        let mut family = |inet: &str, home: &str, to: &str, tcp: u16, dns: u16| {
+            for (what, port) in [("tcp from any to any", tcp), ("udp from any to any port 53", dns)] {
+                rdr.push(format!("rdr pass on lo0 {inet} proto {what} -> {home} port {port}"));
+            }
+            let via = format!("pass {out} route-to (lo0 {home}) {inet}");
+            pass.push(format!("{via} proto tcp from any to {to} {foreign} flags S/SA keep state"));
+            pass.push(format!("{via} proto udp from any to {to} port 53 {foreign} keep state"));
+        };
+        family("inet", "127.0.0.1", "any", self.tcp4, self.dns4);
+        if let Some((tcp, dns)) = self.v6 {
+            family("inet6", "::1", v6, tcp, dns);
+        }
+        // Not redirected means not proxied, so then nothing may leave this way.
+        if self.block_ipv6 || self.v6.is_none() {
             block.push(format!("block return {out} inet6 proto tcp from any to {v6} {foreign}"));
         }
-        family("inet", "127.0.0.1", "any", self.tcp4, self.dns4);
-        match self.v6 {
-            Some((tcp, dns)) => family("inet6", "::1", v6, tcp, dns),
-            // Not redirected means not proxied, so nothing may leave this way.
-            None => {
-                block.push(format!("block return {out} inet6 proto tcp from any to {v6} {foreign}"));
-                block.push(format!("block return {out} inet6 proto udp from any to any port 53 {foreign}"));
-            }
+        if self.v6.is_none() {
+            block.push(format!("block return {out} inet6 proto udp from any to {v6} port 53 {foreign}"));
+        }
+        // Routers often offer DNS at a link-local address. Names that only the proxy should see
+        // must not go there; the system then asks its other servers.
+        if self.private_dns {
+            block.push(format!(
+                "block return {out} inet6 proto {{ tcp, udp }} from any to fe80::/10 port 53 {foreign}"
+            ));
         }
         if self.block_quic {
             block.push(format!("block return {out} proto udp from any to any port 443 {foreign}"));
         }
         // Placeholder addresses lead nowhere.
         block.push(format!("block return {out} inet proto udp from any to 198.18.0.0/15 {foreign}"));
-        [rdr, block, filter].concat().join("\n") + "\n"
+        [rdr, block, pass].concat().join("\n") + "\n"
     }
 }
 
@@ -97,7 +109,7 @@ pub fn apply(r: &Rules) -> Result<()> {
         used("rules", "anchor \"com.apple/*\"")? && used("nat", "rdr-anchor \"com.apple/*\"")?,
         "the packet filter does not use Apple's standard rules; restore /etc/pf.conf and restart"
     );
-    pfctl(&["-a", ANCHOR, "-f", "-"], &r.text())?;
+    pfctl(&["-a", ANCHOR, "-f", "-"], &r.text(&super::network_cards()))?;
     if !std::path::Path::new(TOKEN).exists() {
         // Counted by macOS: the filter goes off again when everybody has returned their token.
         let text = pfctl(&["-E"], "")?;
@@ -184,13 +196,19 @@ impl Filter {
 mod tests {
     use super::*;
 
+    fn rules(v6: Option<(u16, u16)>, on: bool) -> Rules {
+        Rules { tcp4: 1, dns4: 2, v6, block_quic: on, block_ipv6: on, private_dns: on }
+    }
+
     /// Checks the syntax only, so it runs without administrator rights.
     #[test]
     fn rules_are_valid() {
+        let cards = crate::sys::macos::network_cards();
+        assert!(cards.iter().any(|c| c == "lo0"));
         for v6 in [None, Some((3, 4))] {
             for on in [false, true] {
-                let r = Rules { tcp4: 1, dns4: 2, v6, block_quic: on, block_ipv6: on };
-                pfctl(&["-n", "-f", "-"], &r.text()).unwrap_or_else(|e| panic!("{e}\n{}", r.text()));
+                let t = rules(v6, on).text(&cards);
+                pfctl(&["-n", "-f", "-"], &t).unwrap_or_else(|e| panic!("{e}\n{t}"));
             }
         }
         assert!(pfctl(&["-n", "-f", "-"], "pass sideways\n").is_err());
@@ -198,10 +216,12 @@ mod tests {
 
     #[test]
     fn nothing_but_our_own_traffic_escapes() {
-        let r = Rules { tcp4: 1, dns4: 2, v6: None, block_quic: true, block_ipv6: false };
-        for l in r.text().lines().filter(|l| !l.starts_with("rdr")) {
+        let t = rules(None, false).text(&["en0".into()]);
+        for l in t.lines().filter(|l| !l.contains("rdr ")) {
             assert!(l.contains("group != 64999"), "{l}");
         }
-        assert!(r.text().contains("block return out quick on ! lo0 inet6 proto tcp"));
+        assert!(t.contains("block return out quick on ! lo0 inet6 proto tcp"));
+        // The exceptions must come before the rules they are exceptions from.
+        assert!(t.rfind("no rdr").unwrap() < t.find("\nrdr").unwrap());
     }
 }

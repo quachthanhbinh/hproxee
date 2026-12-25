@@ -140,30 +140,41 @@ fn programs_are_redirected_and_released() {
     assert!(r.starts_with("200 198.1"), "{r}");
     assert!(seen("example.com:80"));
 
-    // A neighbour on a made-up IPv6 network, so this works without IPv6 internet. The proxy
-    // cannot reach it, but must have been asked to.
-    let nic = String::from_utf8(
-        Command::new("sh")
-            .args(["-c", "route -n get 1.1.1.1 | awk '/interface:/{print $2}'"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    let nic = nic.trim();
-    sudo(&["ifconfig", nic, "inet6", "fd68:7072::1", "prefixlen", "64", "alias"]);
-    std::thread::sleep(Duration::from_secs(2)); // duplicate address detection
-    let r = curl("http://[fd68:7072::2]/");
-    sudo(&["ifconfig", nic, "inet6", "fd68:7072::1", "-alias"]);
-    assert!(seen("[fd68:7072::2]:80"), "{r}");
-
-    // DNS over a link-local address, as many routers offer it, gets placeholders too.
-    let dig = Command::new("dig")
-        .args(["+short", "+time=3", "+tries=1", &format!("@fe80::7072%{nic}"), "leak.example.com"])
+    // A made-up IPv6 network behind a made-up router, so this works without IPv6 internet. The
+    // proxy cannot reach it, but must have been asked to.
+    let nic = Command::new("sh")
+        .args(["-c", "route -n get 1.1.1.1 | awk '/interface:/{print $2}'"])
         .output()
         .unwrap();
-    let dig = String::from_utf8_lossy(&dig.stdout).into_owned();
-    assert!(dig.starts_with("198.1"), "{dig}");
+    let nic = String::from_utf8(nic.stdout).unwrap();
+    let nic = nic.trim();
+    let route = |what: &str| {
+        let net = ["-inet6", "-net", "2001:db8::", "-prefixlen", "32", "fd68:7072::2"];
+        sudo(&[&["route", "-n", what], &net[..]].concat())
+    };
+    sudo(&["ifconfig", nic, "inet6", "fd68:7072::1", "prefixlen", "64", "alias"]);
+    std::thread::sleep(Duration::from_secs(2)); // duplicate address detection
+    route("add");
+    let r = curl("http://[2001:db8::1]/");
+    route("delete");
+    sudo(&["ifconfig", nic, "inet6", "fd68:7072::1", "-alias"]);
+    assert!(seen("[2001:db8::1]:80"), "{r}");
+
+    // Connections to this Mac itself are left alone, whatever address they use.
+    let web = TcpListener::bind("0.0.0.0:0").unwrap();
+    let web_port = web.local_addr().unwrap().port();
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("1.1.1.1:9").unwrap();
+    let count = up.shared.connections().len();
+    for ip in [std::net::IpAddr::from([127, 0, 0, 1]), probe.local_addr().unwrap().ip()] {
+        let nc = Command::new("/usr/bin/nc")
+            .args(["-z", "-w", "3", &format!("{ip}"), &web_port.to_string()])
+            .status();
+        assert!(nc.unwrap().success(), "{ip}");
+        let (_, from) = web.accept().unwrap();
+        assert_eq!(from.ip(), ip);
+    }
+    assert_eq!(up.shared.connections().len(), count);
 
     // Without its helper hproxee must not pretend that programs still use the proxy.
     sudo(&["pkill", "-TERM", "-f", "hproxee-cli helper"]);
