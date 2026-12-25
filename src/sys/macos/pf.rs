@@ -138,6 +138,8 @@ const _: () = assert!(size_of::<Natlook>() == 84);
 /// _IOWR('D', 23, struct pfioc_natlook)
 const DIOCNATLOOK: libc::c_ulong = 0xc000_0000 | (84 << 16) | ((b'D' as libc::c_ulong) << 8) | 23;
 const PF_OUT: u8 = 2;
+/// How pf files its UDP connections; without it none is found.
+const PF_EXTFILTER_APD: u8 = 1;
 
 fn put(to: &mut [u8; 16], port: &mut [u8; 4], a: SocketAddr) {
     match a.ip() {
@@ -159,6 +161,7 @@ impl Filter {
         let mut q = Natlook {
             af: if peer.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 } as u8,
             proto: if udp { libc::IPPROTO_UDP } else { libc::IPPROTO_TCP } as u8,
+            variant: if udp { PF_EXTFILTER_APD } else { 0 },
             direction: PF_OUT,
             ..Default::default()
         };

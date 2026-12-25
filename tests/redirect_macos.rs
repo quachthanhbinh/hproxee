@@ -72,6 +72,7 @@ fn programs_are_redirected_and_released() {
     let port = free_port();
     let mut up = Profile { default_action: Action::Direct, ..Default::default() };
     up.settings.local_port = port;
+    up.settings.verbose = true;
     let up = Engine::new(up).unwrap();
     up.start(Mode::ListenerOnly).unwrap();
     let seen = |t: &str| up.shared.connections().iter().any(|c| c.target == t);
