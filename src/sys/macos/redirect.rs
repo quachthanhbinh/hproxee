@@ -109,6 +109,8 @@ impl State {
         }))?;
         // The system may still remember answers that it got elsewhere.
         if private_dns && !self.private_dns.load(Ordering::Relaxed) {
+            // The new rules do not end encrypted DNS that already runs through us.
+            sh.connections().iter().filter(|c| file_name(&c.app) == "mDNSResponder").for_each(|c| c.close());
             h.ask(&Request::FlushDns)?;
         }
         self.private_dns.store(private_dns, Ordering::Relaxed);
@@ -205,6 +207,14 @@ impl Shared {
         true
     }
 
+    /// macOS asks servers under this name whether they also offer encrypted DNS, and then moves
+    /// there, out of our sight. Say no when we need to see the queries.
+    fn no_encryption(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let q = dns::parse_query(query)?;
+        let ask = q.name.eq_ignore_ascii_case("_dns.resolver.arpa");
+        (ask && self.redirect.private_dns.load(Ordering::Relaxed)).then(|| dns::answer(query, &q, None))
+    }
+
     async fn on_relay(self: Arc<Self>, client: TcpStream) {
         let (Ok(peer), Ok(relay)) = (client.peer_addr(), client.local_addr()) else { return };
         let refuse = |c: TcpStream| drop(c.set_zero_linger());
@@ -255,7 +265,7 @@ async fn serve_dns(sh: Arc<Shared>, sock: UdpSocket) {
         };
         let (sh, sock, query) = (sh.clone(), sock.clone(), buf[..n].to_vec());
         tokio::spawn(async move {
-            let answer = match sh.placeholder_answer(&query) {
+            let answer = match sh.no_encryption(&query).or_else(|| sh.placeholder_answer(&query)) {
                 Some(a) => Ok(a),
                 None => forward_dns(&sh, &sock, peer, &query).await,
             };

@@ -30,3 +30,9 @@ jobs:
         run: |
           cargo build --locked
           cargo test --locked --test redirect_macos -- --ignored --nocapture
+      - name: Redirect with DNS servers for which macOS uses encryption
+        run: |
+          sudo networksetup -setdnsservers Ethernet 8.8.8.8 8.8.4.4
+          for i in 1 2 3 4 5; do dscacheutil -q host -a name $i.example.com; sleep 1; done
+          netstat -anvp tcp | grep mDNSResponder || echo "no encrypted DNS here"
+          cargo test --locked --test redirect_macos -- --ignored --nocapture

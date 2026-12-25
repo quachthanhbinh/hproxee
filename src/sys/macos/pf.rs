@@ -15,6 +15,8 @@ const ANCHOR: &str = "com.apple/hproxee";
 pub const GROUP: libc::gid_t = 64999;
 /// Remembers, until the next restart of the Mac, that we turned the filter on.
 const TOKEN: &str = "/var/run/hproxee.token";
+/// The account that looks up names for all programs.
+const RESOLVER: &str = "_mdnsresponder";
 
 /// What to redirect, and to which local ports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -72,6 +74,11 @@ impl Rules {
         if self.private_dns {
             block.push(format!(
                 "block return {out} inet6 proto {{ tcp, udp }} from any to fe80::/10 port 53 {foreign}"
+            ));
+            // With servers that offer it, such as 8.8.8.8, macOS switches to encrypted DNS by
+            // itself, which we cannot read. Refused, it goes back to port 53.
+            block.push(format!(
+                "block return {out} proto {{ tcp, udp }} from any to any port {{ 443, 853 }} user {RESOLVER}"
             ));
         }
         if self.block_quic {
@@ -218,7 +225,7 @@ mod tests {
     fn nothing_but_our_own_traffic_escapes() {
         let t = rules(None, false).text(&["en0".into()]);
         for l in t.lines().filter(|l| !l.contains("rdr ")) {
-            assert!(l.contains("group != 64999"), "{l}");
+            assert!(l.contains("group != 64999") || l.contains("user _mdnsresponder"), "{l}");
         }
         assert!(t.contains("block return out quick on ! lo0 inet6 proto tcp"));
         // The exceptions must come before the rules they are exceptions from.
