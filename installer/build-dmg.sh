@@ -62,11 +62,16 @@ codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app/Contents/M
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$app"
 codesign --verify --strict "$app"
 ln -s /Applications "$work/image/Applications"
-# Virus scanners like to look into the new disk image, which makes it "busy" for a moment.
-for try in 1 2 3 4 5; do
-    hdiutil create -ov -volname hproxee -srcfolder "$work/image" -format UDZO \
-        "release/hproxee-$version-macos.dmg" && break
-    [ $try = 5 ] && exit 1
-    sleep 5
-done
-echo "release/hproxee-$version-macos.dmg"
+image=release/hproxee-$version-macos.dmg
+# "hdiutil create -srcfolder" does all this in one go, but fails when a virus scanner is looking
+# into the new disk at the wrong moment. Here the disk is closed regardless.
+size=$(($(du -sm "$work/image" | cut -f1) + 20))
+hdiutil create -quiet -ov -size ${size}m -fs HFS+ -volname hproxee "$work/new.dmg"
+mkdir "$work/disk"
+hdiutil attach -quiet -nobrowse -mountpoint "$work/disk" "$work/new.dmg"
+ditto "$work/image" "$work/disk" || { hdiutil detach -quiet -force "$work/disk"; exit 1; }
+sync
+hdiutil detach -quiet -force "$work/disk"
+hdiutil convert -quiet -ov "$work/new.dmg" -format UDZO -o "$image"
+hdiutil verify -quiet "$image"
+echo "$image"
