@@ -71,6 +71,7 @@ impl std::error::Error for TargetRefused {}
 
 pub struct Resolver<'a> {
     pub dns: &'a Dns,
+    pub(crate) sockets: &'a crate::sys::redirect::State,
     /// See [`Dns::resolve`].
     pub bypass: bool,
 }
@@ -78,8 +79,8 @@ pub struct Resolver<'a> {
 impl Resolver<'_> {
     pub async fn connect(&self, t: &Target) -> Result<TcpStream> {
         let mut last = anyhow!("no address for {t}");
-        for a in self.dns.resolve(&t.host_text(), t.port, self.bypass).await? {
-            match TcpStream::connect(a).await {
+        for a in self.dns.resolve(self.sockets, &t.host_text(), t.port, self.bypass).await? {
+            match self.sockets.connect(a).await {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     return Ok(s);
@@ -234,7 +235,7 @@ async fn socks4<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Host::Name(n) => r
             .dns
-            .resolve(n, t.port, r.bypass)
+            .resolve(r.sockets, n, t.port, r.bypass)
             .await?
             .iter()
             .find_map(|a| match a.ip() {

@@ -1,5 +1,6 @@
 //! Rule parsing and matching. Rules are checked top to bottom; the first match wins.
 use crate::config::{Action, Profile};
+use crate::sys;
 use anyhow::{Context, Result, bail};
 use std::net::IpAddr;
 
@@ -65,7 +66,7 @@ fn expand(s: &str) -> String {
         let Some(len) = rest[a + 1..].find('%') else { break };
         let name = &rest[a + 1..a + 1 + len];
         out.push_str(&rest[..a]);
-        match std::env::var_os(name).filter(|_| !name.is_empty()) {
+        match sys::variable(name).filter(|_| !name.is_empty()) {
             Some(v) => out.push_str(&v.to_string_lossy()),
             None => out.push_str(&rest[a..a + len + 2]),
         }
@@ -150,7 +151,7 @@ pub fn file_name(path: &str) -> &str {
 
 impl CompiledRule {
     fn matches(&self, q: &Query) -> bool {
-        let app = |p: &String| wildcard(p, if p.contains('\\') { q.app } else { file_name(q.app) });
+        let app = |p: &String| wildcard(p, if p.contains(sys::PATH_SEPARATOR) { q.app } else { file_name(q.app) });
         let host = |h: &HostPat| match h {
             HostPat::Wild(w) => {
                 q.host.is_some_and(|n| wildcard(w, n))

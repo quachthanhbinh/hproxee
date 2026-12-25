@@ -1,4 +1,5 @@
 //! Profile: proxies, chains, rules and settings, stored as JSON.
+use crate::sys;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -282,53 +283,34 @@ impl Profile {
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into()).join("hproxee")
+    sys::data_dir().unwrap_or_else(|| ".".into()).join("hproxee")
 }
 pub fn default_profile_path() -> PathBuf {
     data_dir().join("default.json")
 }
 
+/// What every operating system puts before an encrypted password.
+const SEALED: [&str; 2] = ["dpapi:", "keychain:"];
+
 fn ser_secret<S: Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
     if v.is_empty() {
         return s.serialize_str("");
     }
-    let enc = dpapi(v.as_bytes(), true)
-        .ok_or_else(|| serde::ser::Error::custom("DPAPI could not encrypt the password"))?;
-    s.serialize_str(&format!("dpapi:{}", B64.encode(enc)))
+    let enc = sys::seal(v.as_bytes()).map_err(serde::ser::Error::custom)?;
+    s.serialize_str(&format!("{}{}", sys::SEALED, B64.encode(enc)))
 }
 
 /// Accepts plain text too, so a profile can be written by hand.
 fn de_secret<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let s = String::deserialize(d)?;
-    let Some(b) = s.strip_prefix("dpapi:") else { return Ok(s) };
+    let Some(b) = s.strip_prefix(sys::SEALED) else {
+        // Sealed by hproxee on another operating system.
+        return Ok(if SEALED.iter().any(|x| s.starts_with(x)) { String::new() } else { s });
+    };
     // A profile from another user or PC cannot be decrypted: the password must be re-entered.
-    Ok(B64
-        .decode(b)
-        .ok()
-        .and_then(|b| dpapi(&b, false))
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default())
-}
-
-fn dpapi(data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
-    const NO_UI: u32 = CRYPTPROTECT_UI_FORBIDDEN;
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
-    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-    unsafe {
-        let ok = if encrypt {
-            CryptProtectData(&input, null(), null(), null(), null(), NO_UI, &mut out)
-        } else {
-            CryptUnprotectData(&input, null_mut(), null(), null(), null(), NO_UI, &mut out)
-        };
-        if ok == 0 {
-            return None;
-        }
-        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        LocalFree(out.pbData as _);
-        Some(v)
-    }
+    let Some(b) = B64.decode(b).ok() else { return Ok(String::new()) };
+    let b = sys::unseal(&b).map_err(serde::de::Error::custom)?;
+    Ok(b.and_then(|b| String::from_utf8(b).ok()).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -345,7 +327,7 @@ mod tests {
         });
         p.default_action = Action::Proxy("a".into());
         let j = serde_json::to_string(&p).unwrap();
-        assert!(!j.contains("s3cret!") && j.contains("dpapi:"));
+        assert!(!j.contains("s3cret!") && j.contains(sys::SEALED));
         assert_eq!(serde_json::from_str::<Profile>(&j).unwrap(), p);
     }
 

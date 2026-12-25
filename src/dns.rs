@@ -1,4 +1,5 @@
 //! DNS: placeholder ("fake") IPs, passive IP -> name learning, and a small resolver.
+use crate::sys::{self, redirect::State};
 use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -177,13 +178,19 @@ impl Dns {
 
     /// Resolve for real. With `bypass`, ask the DNS servers from a socket that our own
     /// interception ignores; the system resolver would return placeholder IPs.
-    pub async fn resolve(&self, host: &str, port: u16, bypass: bool) -> Result<Vec<SocketAddr>> {
+    pub(crate) async fn resolve(
+        &self,
+        sockets: &State,
+        host: &str,
+        port: u16,
+        bypass: bool,
+    ) -> Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
         if bypass && host.contains('.') {
-            for server in system_servers() {
-                if let Ok(ips) = self.ask(server, host).await
+            for server in sys::dns_servers() {
+                if let Ok(ips) = self.ask(sockets, server, host).await
                     && !ips.is_empty()
                 {
                     return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
@@ -199,9 +206,8 @@ impl Dns {
         Ok(v)
     }
 
-    async fn ask(&self, server: IpAddr, host: &str) -> Result<Vec<IpAddr>> {
-        let any = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-        let sock = tokio::net::UdpSocket::bind(any).await?;
+    async fn ask(&self, sockets: &State, server: IpAddr, host: &str) -> Result<Vec<IpAddr>> {
+        let sock = sockets.udp(server).await?;
         let port = sock.local_addr()?.port();
         self.own_ports.lock().unwrap().insert(port);
         let _guard = PortGuard(self, port);
@@ -229,36 +235,6 @@ impl Drop for PortGuard<'_> {
     fn drop(&mut self) {
         self.0.own_ports.lock().unwrap().remove(&self.1);
     }
-}
-
-/// IPv4 DNS servers configured in Windows.
-fn system_servers() -> Vec<IpAddr> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::*;
-    let mut out = vec![];
-    let mut buf = vec![0u64; 2048];
-    let mut n = (buf.len() * 8) as u32;
-    unsafe {
-        let info = buf.as_mut_ptr() as *mut FIXED_INFO_W2KSP1;
-        if GetNetworkParams(info, &mut n) != 0 {
-            return out;
-        }
-        let mut node: *const IP_ADDR_STRING = &(*info).DnsServerList;
-        while !node.is_null() {
-            let text = (*node).IpAddress.String.iter().take_while(|c| **c != 0);
-            let text: String = text.map(|c| *c as u8 as char).collect();
-            if let Ok(ip) = text.parse() {
-                out.push(ip);
-            }
-            node = (*node).Next;
-        }
-    }
-    out
-}
-
-/// Forget cached answers, so no app keeps a placeholder IP (or skips getting one).
-pub fn flush_system_cache() {
-    windows_link::link!("dnsapi.dll" "system" fn DnsFlushResolverCache() -> i32);
-    unsafe { DnsFlushResolverCache() };
 }
 
 #[cfg(test)]

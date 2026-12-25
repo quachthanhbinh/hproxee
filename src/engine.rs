@@ -1,17 +1,16 @@
 //! Ties everything together: decides about packets, relays connections, keeps statistics.
 use crate::config::{Action, ChainKind, Profile, Protocol, ProxyServer, data_dir};
-use crate::divert::{Divert, Verdict};
 use crate::dns::{self, Dns};
 use crate::process::{self, Names};
 use crate::proxy::{self, Host, Resolver, Target, TargetRefused};
 use crate::rules::{Compiled, Decision, Query, file_name};
-use crate::packet;
+use crate::sys::{self, redirect::{self, Redirect}};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -62,32 +61,19 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// Remote IP, local port, local IP. Reflected packets keep exactly these three.
-type NatKey = (IpAddr, u16, IpAddr);
-
-struct Flow {
-    pid: u32,
-    app: String,
-    target: Target,
-    decision: Decision,
-}
-
-struct NatEntry {
-    remote_port: u16,
-    created: Instant,
-    /// None: the connection goes out untouched.
-    flow: Option<Arc<Flow>>,
-    accepted: bool,
-    closed: Option<Instant>,
+pub(crate) struct Flow {
+    pub pid: u32,
+    pub app: String,
+    pub target: Target,
+    pub decision: Decision,
 }
 
 pub struct Shared {
-    compiled: RwLock<Arc<Compiled>>,
+    pub(crate) compiled: RwLock<Arc<Compiled>>,
     pub dns: Dns,
-    names: Names,
-    nat: Mutex<HashMap<NatKey, NatEntry>>,
-    last_gc: Mutex<Instant>,
-    quic: Mutex<HashMap<(u16, IpAddr), (Instant, bool)>>,
+    pub(crate) names: Names,
+    /// What the interception of this operating system keeps.
+    pub(crate) redirect: redirect::State,
     /// Local programs that are themselves configured as proxies (Tor, ssh, ...).
     local_proxies: Mutex<(Option<Instant>, Vec<u32>)>,
     conns: Mutex<BTreeMap<u64, Arc<Conn>>>,
@@ -95,41 +81,25 @@ pub struct Shared {
     dead: Mutex<HashMap<String, Instant>>,
     round_robin: AtomicUsize,
     next_id: AtomicU64,
-    relay_port: AtomicU16,
     /// Packet interception is on.
     diverting: AtomicBool,
     pub total_up: AtomicU64,
     pub total_down: AtomicU64,
 }
 
-fn now_text() -> String {
-    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    unsafe {
-        let mut t = std::mem::zeroed();
-        GetLocalTime(&mut t);
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-        )
-    }
-}
-
 impl Shared {
-    fn new(c: Compiled) -> Self {
+    pub(crate) fn new(c: Compiled) -> Self {
         Self {
             compiled: RwLock::new(Arc::new(c)),
             dns: Dns::default(),
             names: Names::default(),
-            nat: Default::default(),
-            last_gc: Mutex::new(Instant::now()),
-            quic: Default::default(),
+            redirect: Default::default(),
             local_proxies: Default::default(),
             conns: Default::default(),
             log: Default::default(),
             dead: Default::default(),
             round_robin: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
-            relay_port: AtomicU16::new(0),
             diverting: AtomicBool::new(false),
             total_up: AtomicU64::new(0),
             total_down: AtomicU64::new(0),
@@ -146,7 +116,7 @@ impl Shared {
         if level == Level::Debug && !s.verbose {
             return;
         }
-        let line = LogLine { time: now_text(), level, text: text.into() };
+        let line = LogLine { time: sys::local_time(), level, text: text.into() };
         let mut l = self.log.lock().unwrap();
         if s.log_to_file {
             let dir = data_dir().join("logs");
@@ -175,74 +145,19 @@ impl Shared {
 
     fn resolver(&self) -> Resolver<'_> {
         let bypass = self.diverting.load(Relaxed) && self.compiled().profile.settings.dns_via_proxy;
-        Resolver { dns: &self.dns, bypass }
+        Resolver { dns: &self.dns, sockets: &self.redirect, bypass }
     }
 
-    // ---- packets ----
+    // ---- decisions ----
 
-    /// Decide what happens to one captured packet, editing it if needed.
-    pub fn on_packet(&self, p: &mut [u8], outbound: bool) -> Verdict {
-        let Some(i) = packet::parse(p) else { return Verdict::Pass };
-        if !outbound {
-            if i.proto == packet::UDP {
-                self.dns.learn(packet::udp_payload(p, &i));
-            }
-            return Verdict::Pass;
-        }
-        match (i.proto, i.dst.port()) {
-            (packet::UDP, 53) => self.on_dns(p, &i),
-            (packet::UDP, _) => self.on_quic(&i),
-            _ => self.on_tcp(p, &i),
-        }
-    }
-
-    fn on_dns(&self, p: &[u8], i: &packet::Info) -> Verdict {
-        let c = self.compiled();
-        if !c.profile.settings.dns_via_proxy || self.dns.is_own_port(i.src.port()) {
-            return Verdict::Pass;
-        }
-        let body = packet::udp_payload(p, i);
-        let Some(q) = dns::parse_query(body) else { return Verdict::Pass };
-        if c.dns_excluded(&q.name) {
-            return Verdict::Pass;
-        }
-        let ip = match q.qtype {
-            dns::A => Some(self.dns.fake_for(&q.name)),
-            dns::AAAA | dns::HTTPS => None,
-            _ => return Verdict::Pass,
-        };
-        Verdict::Reply(packet::make_udp_reply(p, i, &dns::answer(body, &q, ip)))
-    }
-
-    fn on_quic(&self, i: &packet::Info) -> Verdict {
-        let c = self.compiled();
-        // A placeholder IP leads nowhere; dropping makes the app fall back to TCP.
-        if dns::is_fake(i.dst.ip()) {
-            return Verdict::Drop;
-        }
-        if !c.profile.settings.block_quic {
-            return Verdict::Pass;
-        }
-        let mut m = self.quic.lock().unwrap();
-        m.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(5));
-        let (_, drop) = *m.entry((i.src.port(), i.dst.ip())).or_insert_with(|| {
-            let pid = process::udp_owner(i.src.port());
-            let app = pid.map_or("unknown".into(), |p| self.names.path(p));
-            let own = pid.is_some_and(|p| self.is_exempt(p));
-            let d = self.decide(&app, i.dst);
-            (Instant::now(), !own && d.action != Action::Direct)
-        });
-        if drop { Verdict::Drop } else { Verdict::Pass }
-    }
-
-    fn decide(&self, app: &str, dst: SocketAddr) -> Decision {
+    pub(crate) fn decide(&self, app: &str, dst: SocketAddr) -> Decision {
         let name = self.dns.name_of(dst.ip());
         let ip = (!dns::is_fake(dst.ip())).then_some(dst.ip());
         self.compiled().decide(&Query { app, host: name.as_deref(), ip, port: dst.port() })
     }
 
     /// Our own traffic, and that of local proxy programs, must go out directly or it would loop.
-    fn is_exempt(&self, pid: u32) -> bool {
+    pub(crate) fn is_exempt(&self, pid: u32) -> bool {
         if pid == std::process::id() {
             return true;
         }
@@ -254,116 +169,9 @@ impl Shared {
             };
             let c = self.compiled();
             let ports = c.profile.proxies.iter().filter(|p| local(&p.host)).map(|p| p.port);
-            *lp = (Some(Instant::now()), ports.filter_map(process::tcp_listener_pid).collect());
+            *lp = (Some(Instant::now()), ports.filter_map(|p| self.redirect.listener_pid(p)).collect());
         }
         lp.1.contains(&pid)
-    }
-
-    fn on_tcp(&self, p: &mut [u8], i: &packet::Info) -> Verdict {
-        let relay = self.relay_port.load(Relaxed);
-        if i.src.port() == relay {
-            // Our relay answers: make it look like the real server.
-            let key = (i.dst.ip(), i.dst.port(), i.src.ip());
-            return match self.nat.lock().unwrap().get(&key) {
-                Some(NatEntry { remote_port, flow: Some(_), .. }) => {
-                    let from = SocketAddr::new(i.dst.ip(), *remote_port);
-                    packet::set_addrs(p, i.l4, from, SocketAddr::new(i.src.ip(), i.dst.port()));
-                    Verdict::Reflect
-                }
-                _ => Verdict::Pass,
-            };
-        }
-        let key = (i.dst.ip(), i.src.port(), i.src.ip());
-        if packet::is_syn(p, i) && !self.is_repeat_syn(&key, i.dst.port()) {
-            let flow = self.classify(i);
-            if let Some(f) = &flow
-                && f.decision.action == Action::Block
-            {
-                self.log(
-                    Level::Info,
-                    format!("{} -> {}: blocked by '{}'", file_name(&f.app), f.target, f.decision.rule),
-                );
-                return Verdict::Reply(packet::make_rst(p, i));
-            }
-            if let Some(f) = &flow
-                && f.decision.action != Action::Direct
-                && i.dst.is_ipv6()
-                && self.compiled().profile.settings.refuse_ipv6
-            {
-                self.log(
-                    Level::Debug,
-                    format!("{} -> {}: IPv6 refused, expecting IPv4", file_name(&f.app), f.target),
-                );
-                return Verdict::Reply(packet::make_rst(p, i));
-            }
-            let entry = NatEntry {
-                remote_port: i.dst.port(),
-                created: Instant::now(),
-                flow,
-                accepted: false,
-                closed: None,
-            };
-            self.nat.lock().unwrap().insert(key, entry);
-            self.collect_garbage();
-        }
-        match self.nat.lock().unwrap().get(&key) {
-            Some(e) if e.flow.is_some() && e.remote_port == i.dst.port() => {
-                let from = SocketAddr::new(i.dst.ip(), i.src.port());
-                packet::set_addrs(p, i.l4, from, SocketAddr::new(i.src.ip(), relay));
-                Verdict::Reflect
-            }
-            // Untouched, or opened before we started.
-            _ => Verdict::Pass,
-        }
-    }
-
-    /// A retransmitted SYN must keep the decision made for the first one.
-    fn is_repeat_syn(&self, key: &NatKey, port: u16) -> bool {
-        self.nat.lock().unwrap().get(key).is_some_and(|e| {
-            e.remote_port == port
-                && !e.accepted
-                && e.closed.is_none()
-                && e.created.elapsed() < Duration::from_secs(30)
-        })
-    }
-
-    fn classify(&self, i: &packet::Info) -> Option<Arc<Flow>> {
-        let pid = process::tcp_owner(i.src, i.dst).unwrap_or(0);
-        if pid != 0 && self.is_exempt(pid) {
-            return None;
-        }
-        let app = if pid == 0 { "unknown".into() } else { self.names.path(pid) };
-        let decision = self.decide(&app, i.dst);
-        let fake = dns::is_fake(i.dst.ip());
-        let name = self.dns.name_of(i.dst.ip());
-        let host = match (&name, fake) {
-            (Some(n), true) => Host::Name(n.clone()),
-            _ => Host::Ip(i.dst.ip()),
-        };
-        let target = Target { host, port: i.dst.port() };
-        if decision.action == Action::Direct && !fake {
-            let shown = name.map(|n| format!(" ({n})")).unwrap_or_default();
-            self.log(
-                Level::Info,
-                format!("{} -> {target}{shown}: direct, rule '{}'", file_name(&app), decision.rule),
-            );
-            return None;
-        }
-        Some(Arc::new(Flow { pid, app, target, decision }))
-    }
-
-    fn collect_garbage(&self) {
-        let mut last = self.last_gc.lock().unwrap();
-        if last.elapsed() < Duration::from_secs(10) {
-            return;
-        }
-        *last = Instant::now();
-        self.nat.lock().unwrap().retain(|_, e| match (e.closed, e.accepted) {
-            // Leave time for the last FIN and ACK packets.
-            (Some(t), _) => t.elapsed() < Duration::from_secs(60),
-            (None, true) => true,
-            (None, false) => e.created.elapsed() < Duration::from_secs(60),
-        });
     }
 
     // ---- connections ----
@@ -474,7 +282,7 @@ impl Shared {
     }
 
     /// Connect and copy data both ways until either side ends or the user closes it.
-    async fn serve(&self, mut client: TcpStream, flow: &Flow, initial: Vec<u8>, reply: Reply) {
+    pub(crate) async fn serve(&self, mut client: TcpStream, flow: &Flow, initial: Vec<u8>, reply: Reply) {
         let conn = self.track(flow);
         let app = file_name(&flow.app).to_string();
         // The client was told about the failure, and must get to read that.
@@ -529,33 +337,6 @@ impl Shared {
         *conn.ended.lock().unwrap() = Some(Instant::now());
     }
 
-    async fn on_relay(self: Arc<Self>, client: TcpStream) {
-        let (Ok(peer), Ok(local)) = (client.peer_addr(), client.local_addr()) else { return };
-        let key = (peer.ip(), peer.port(), local.ip());
-        let (flow, port) = {
-            let mut nat = self.nat.lock().unwrap();
-            match nat.get_mut(&key) {
-                Some(NatEntry { flow: Some(f), accepted, remote_port, .. }) if !*accepted => {
-                    *accepted = true;
-                    (f.clone(), *remote_port)
-                }
-                // Not a redirected connection: somebody on the network found the port.
-                _ => {
-                    let _ = client.set_zero_linger();
-                    return;
-                }
-            }
-        };
-        let _ = client.set_nodelay(true);
-        self.serve(client, &flow, vec![], Reply::None).await;
-        if let Some(e) = self.nat.lock().unwrap().get_mut(&key)
-            && e.remote_port == port
-            && e.flow.as_ref().is_some_and(|f| Arc::ptr_eq(f, &flow))
-        {
-            e.closed = Some(Instant::now());
-        }
-    }
-
     /// A client of the local SOCKS/HTTP listener.
     async fn on_local(self: Arc<Self>, mut client: TcpStream) {
         let limit = Duration::from_secs(30);
@@ -582,7 +363,7 @@ impl Shared {
 
 /// How the local listener reports the result of connecting.
 #[derive(Clone, Copy)]
-enum Reply {
+pub(crate) enum Reply {
     None,
     Socks4,
     Socks5,
@@ -697,7 +478,7 @@ async fn read_request(s: &mut TcpStream) -> Result<(Target, Vec<u8>, Reply)> {
 
 struct Running {
     tasks: Vec<JoinHandle<()>>,
-    divert: Option<(Arc<Divert>, std::thread::JoinHandle<()>)>,
+    redirect: Option<Redirect>,
 }
 
 pub struct Engine {
@@ -714,59 +495,29 @@ pub enum Mode {
     ListenerOnly,
 }
 
-const FIREWALL_RULE: &str = "hproxee relay";
-
-fn netsh(args: &[&str]) -> bool {
-    crate::process::system_tool("netsh.exe", &[&["advfirewall", "firewall"], args].concat()).is_some()
-}
-
-/// Undo what running leaves in Windows; the uninstaller calls this. The WinDivert driver may
-/// belong to another program, so it is unloaded only when it was started from our folder.
-pub fn cleanup() -> Result<()> {
-    remove_relay_rule();
-    let exe = std::env::current_exe()?;
-    let dir = exe.parent().context("no program directory")?.to_string_lossy().to_lowercase();
-    if let Some(info) = crate::process::system_tool("sc.exe", &["qc", "WinDivert"])
-        && info.to_lowercase().contains(&format!("{dir}\\windivert64.sys"))
-    {
-        crate::process::system_tool("sc.exe", &["stop", "WinDivert"]);
-    }
-    Ok(())
-}
-
-/// Reflected packets look like incoming connections, which the firewall blocks by default.
-fn allow_relay(port: u16) -> Result<()> {
-    remove_relay_rule();
-    let exe = std::env::current_exe()?;
-    let ok = netsh(&[
-        "add",
-        "rule",
-        &format!("name={FIREWALL_RULE}"),
-        "dir=in",
-        "action=allow",
-        "protocol=TCP",
-        &format!("localport={port}"),
-        &format!("program={}", exe.display()),
-    ]);
-    if ok { Ok(()) } else { bail!("cannot add the Windows Firewall rule") }
-}
-fn remove_relay_rule() {
-    netsh(&["delete", "rule", &format!("name={FIREWALL_RULE}")]);
-}
-
-/// IPv4 and IPv6 listeners on one common port.
-async fn bind_relay() -> Result<Vec<TcpListener>> {
-    for _ in 0..20 {
-        let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-        let port = v4.local_addr()?.port();
-        match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await {
-            Ok(v6) => return Ok(vec![v4, v6]),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(_) => return Ok(vec![v4]), // IPv6 is disabled
+/// Serve every connection to `l` until the task is aborted.
+pub(crate) fn spawn_accept<F>(
+    rt: &tokio::runtime::Runtime,
+    sh: &Arc<Shared>,
+    l: TcpListener,
+    serve: impl Fn(Arc<Shared>, TcpStream) -> F + Send + 'static,
+) -> JoinHandle<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let sh = sh.clone();
+    rt.spawn(async move {
+        loop {
+            match l.accept().await {
+                Ok((s, _)) => drop(tokio::spawn(serve(sh.clone(), s))),
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
         }
-    }
-    bail!("no free port for the relay")
+    })
 }
+
+/// Undo what running leaves in the system; the uninstaller calls this.
+pub use crate::sys::redirect::cleanup;
 
 impl Engine {
     pub fn new(profile: Profile) -> Result<Self> {
@@ -778,14 +529,16 @@ impl Engine {
     /// Apply an edited profile. New connections use it at once; the old one stays on error.
     pub fn set_profile(&self, p: Profile) -> Result<()> {
         let dns_mode = |p: &Profile| p.settings.dns_via_proxy;
-        let changed = dns_mode(&self.shared.compiled().profile) != dns_mode(&p);
-        let c = Compiled::new(p)?;
-        *self.shared.compiled.write().unwrap() = Arc::new(c);
+        let old = self.shared.compiled();
+        let changed = dns_mode(&old.profile) != dns_mode(&p);
+        *self.shared.compiled.write().unwrap() = Arc::new(Compiled::new(p)?);
         self.shared.local_proxies.lock().unwrap().0 = None;
         self.shared.dead.lock().unwrap().clear();
-        self.shared.quic.lock().unwrap().clear();
-        if changed && self.shared.diverting.load(Relaxed) {
-            dns::flush_system_cache();
+        if self.is_transparent()
+            && let Err(e) = self.shared.redirect.profile_changed(&self.shared, changed)
+        {
+            *self.shared.compiled.write().unwrap() = old;
+            return Err(e);
         }
         Ok(())
     }
@@ -797,70 +550,39 @@ impl Engine {
         self.shared.diverting.load(Relaxed)
     }
 
-    fn accept_loop(&self, l: TcpListener, transparent: bool) -> JoinHandle<()> {
-        let sh = self.shared.clone();
-        self.rt.spawn(async move {
-            loop {
-                match l.accept().await {
-                    Ok((s, _)) if transparent => drop(tokio::spawn(sh.clone().on_relay(s))),
-                    Ok((s, _)) => drop(tokio::spawn(sh.clone().on_local(s))),
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                }
-            }
-        })
-    }
-
     pub fn start(&self, mode: Mode) -> Result<()> {
+        // May wait for the user to type a password, so without holding the lock.
+        let ready = match mode {
+            Mode::Transparent if !self.is_running() => Some(Redirect::prepare()?),
+            _ => None,
+        };
         let mut running = self.running.lock().unwrap();
         if running.is_some() {
             return Ok(());
         }
         let s = self.shared.compiled().profile.settings.clone();
-        let mut r = Running { tasks: vec![], divert: None };
+        let mut r = Running { tasks: vec![], redirect: None };
         if s.local_listener || mode == Mode::ListenerOnly {
             let l = self
                 .rt
                 .block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, s.local_port)))
                 .with_context(|| format!("cannot listen on 127.0.0.1:{}", s.local_port))?;
             let at = l.local_addr()?;
-            r.tasks.push(self.accept_loop(l, false));
+            r.tasks.push(spawn_accept(&self.rt, &self.shared, l, Shared::on_local));
             self.shared.log(Level::Info, format!("SOCKS/HTTP listener on {at}"));
         }
-        if mode == Mode::Transparent
-            && let Err(e) = self.start_divert(&mut r)
-        {
-            r.tasks.iter().for_each(|t| t.abort());
-            return Err(e);
+        if let Some(ready) = ready {
+            match Redirect::start(ready, &self.shared, &self.rt, &mut r.tasks) {
+                Ok(x) => r.redirect = Some(x),
+                Err(e) => {
+                    r.tasks.iter().for_each(|t| t.abort());
+                    return Err(e);
+                }
+            }
+            self.shared.diverting.store(true, Relaxed);
         }
         *running = Some(r);
         self.shared.log(Level::Info, "Started");
-        Ok(())
-    }
-
-    fn start_divert(&self, r: &mut Running) -> Result<()> {
-        if crate::STORE {
-            bail!("the Microsoft Store edition only offers the local proxy");
-        }
-        if !process::is_elevated() {
-            bail!("administrator rights are required");
-        }
-        let listeners = self.rt.block_on(bind_relay())?;
-        let port = listeners[0].local_addr()?.port();
-        self.shared.relay_port.store(port, Relaxed);
-        self.shared.nat.lock().unwrap().clear();
-        allow_relay(port)?;
-        for l in listeners {
-            r.tasks.push(self.accept_loop(l, true));
-        }
-        let d = Divert::open().inspect_err(|_| remove_relay_rule())?;
-        let (d2, sh) = (d.clone(), self.shared.clone());
-        let thread = std::thread::Builder::new()
-            .name("divert".into())
-            .spawn(move || d2.run(|p, out| sh.on_packet(p, out)))?;
-        r.divert = Some((d, thread));
-        self.shared.diverting.store(true, Relaxed);
-        // Old cache entries would hide host names from us.
-        dns::flush_system_cache();
         Ok(())
     }
 
@@ -869,13 +591,9 @@ impl Engine {
         r.tasks.iter().for_each(|t| t.abort());
         // Reset relayed connections while their packets can still be translated.
         self.shared.connections().iter().filter(|c| c.is_active()).for_each(|c| c.close());
-        if let Some((d, thread)) = r.divert {
-            std::thread::sleep(Duration::from_millis(200));
-            d.stop();
-            let _ = thread.join();
+        if let Some(x) = r.redirect {
+            x.stop();
             self.shared.diverting.store(false, Relaxed);
-            remove_relay_rule();
-            dns::flush_system_cache();
         }
         self.shared.log(Level::Info, "Stopped");
     }
@@ -947,129 +665,10 @@ async fn check(sh: &Shared, p: &ProxyServer, target: &str) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Rule;
-    use crate::dns::tests::query;
-    use crate::packet::tests::{ACK_FLAG, SYN_FLAG, tcp, v4, v6};
-    use crate::packet::{TCP, UDP, parse};
-
-    fn shared(p: Profile) -> Shared {
-        let s = Shared::new(Compiled::new(p).unwrap());
-        s.relay_port.store(9999, Relaxed);
-        s
-    }
-    fn addr(s: &str) -> SocketAddr {
-        s.parse().unwrap()
-    }
-    const ME: &str = "192.168.1.2:5000";
-
-    #[test]
-    fn proxied_connection_is_translated_both_ways() {
-        let s = shared(Profile { default_action: Action::Proxy("p".into()), ..Default::default() });
-        let mut p = v4(TCP, ME, "1.2.3.4:443", &tcp(1, SYN_FLAG));
-        assert_eq!(s.on_packet(&mut p, true), Verdict::Reflect);
-        let i = parse(&p).unwrap();
-        assert_eq!((i.src, i.dst), (addr("1.2.3.4:5000"), addr("192.168.1.2:9999")));
-        let mut p = v4(TCP, "192.168.1.2:9999", "1.2.3.4:5000", &tcp(1, SYN_FLAG | ACK_FLAG));
-        assert_eq!(s.on_packet(&mut p, true), Verdict::Reflect);
-        let i = parse(&p).unwrap();
-        assert_eq!((i.src, i.dst), (addr("1.2.3.4:443"), addr(ME)));
-        let mut p = v4(TCP, ME, "1.2.3.4:443", &tcp(2, ACK_FLAG));
-        assert_eq!(s.on_packet(&mut p, true), Verdict::Reflect);
-    }
-
-    #[test]
-    fn direct_and_existing_connections_are_untouched() {
-        let s = shared(Profile { default_action: Action::Proxy("p".into()), ..Default::default() });
-        // LAN rule
-        let orig = v4(TCP, ME, "192.168.1.9:80", &tcp(1, SYN_FLAG));
-        let mut p = orig.clone();
-        assert_eq!(s.on_packet(&mut p, true), Verdict::Pass);
-        assert_eq!(p, orig);
-        // no SYN seen
-        assert_eq!(s.on_packet(&mut v4(TCP, ME, "9.9.9.9:80", &tcp(1, ACK_FLAG)), true), Verdict::Pass);
-    }
-
-    #[test]
-    fn decision_survives_profile_change_during_handshake() {
-        let s = shared(Profile::default());
-        let mut syn = v4(TCP, ME, "1.2.3.4:443", &tcp(1, SYN_FLAG));
-        assert_eq!(s.on_packet(&mut syn, true), Verdict::Pass);
-        let p = Profile { default_action: Action::Block, ..Default::default() };
-        *s.compiled.write().unwrap() = Arc::new(Compiled::new(p).unwrap());
-        assert_eq!(s.on_packet(&mut syn, true), Verdict::Pass);
-    }
-
-    #[test]
-    fn blocked_connection_is_reset() {
-        let s = shared(Profile { default_action: Action::Block, ..Default::default() });
-        let v = s.on_packet(&mut v4(TCP, ME, "1.2.3.4:443", &tcp(1, SYN_FLAG)), true);
-        let Verdict::Reply(r) = v else { panic!("{v:?}") };
-        assert_eq!(parse(&r).unwrap().dst, addr(ME));
-    }
-
-    #[test]
-    fn proxied_ipv6_is_refused_so_apps_fall_back_to_ipv4() {
-        let syn = || v6(TCP, "[2001:db8::1]:5000", "[2606:4700::1]:443", &tcp(1, SYN_FLAG));
-        let mut p = Profile { default_action: Action::Proxy("p".into()), ..Default::default() };
-        let Verdict::Reply(r) = shared(p.clone()).on_packet(&mut syn(), true) else {
-            panic!("IPv6 was not refused")
-        };
-        assert_eq!(parse(&r).unwrap().dst, addr("[2001:db8::1]:5000"));
-        // Direct IPv6 keeps working, and proxies with IPv6 can be used by turning this off.
-        assert_eq!(shared(Profile::default()).on_packet(&mut syn(), true), Verdict::Pass);
-        p.settings.refuse_ipv6 = false;
-        assert_eq!(shared(p).on_packet(&mut syn(), true), Verdict::Reflect);
-    }
-
-    fn dns_packet(name: &str, qtype: u16) -> Vec<u8> {
-        let body = query(name, qtype);
-        let mut l4 = vec![0u8; 8];
-        l4[4..6].copy_from_slice(&((8 + body.len()) as u16).to_be_bytes());
-        l4.extend(body);
-        v4(UDP, "192.168.1.2:6000", "8.8.8.8:53", &l4)
-    }
-
-    #[test]
-    fn placeholder_dns_carries_the_name_to_rules_and_proxy() {
-        let mut p = Profile { default_action: Action::Block, ..Default::default() };
-        p.settings.dns_via_proxy = true;
-        p.rules.push(Rule {
-            name: "site".into(),
-            hosts: "*.site.com".into(),
-            action: Action::Proxy("p".into()),
-            ..Default::default()
-        });
-        let s = shared(p);
-        let Verdict::Reply(r) = s.on_packet(&mut dns_packet("www.site.com", dns::A), true) else {
-            panic!()
-        };
-        let (_, ips) = dns::parse_answers(packet::udp_payload(&r, &parse(&r).unwrap())).unwrap();
-        assert!(dns::is_fake(ips[0]));
-        let mut syn = v4(TCP, ME, &format!("{}:443", ips[0]), &tcp(1, SYN_FLAG));
-        assert_eq!(s.on_packet(&mut syn, true), Verdict::Reflect);
-        let nat = s.nat.lock().unwrap();
-        let flow = nat.values().next().unwrap().flow.clone().unwrap();
-        assert_eq!(flow.target, Target::new("www.site.com", 443));
-        assert_eq!(flow.decision.rule, "site");
-        drop(nat);
-        assert_eq!(s.on_packet(&mut dns_packet("nas.local", dns::A), true), Verdict::Pass);
-        assert!(matches!(s.on_packet(&mut dns_packet("a.com", dns::AAAA), true), Verdict::Reply(_)));
-        let quic = &mut v4(UDP, ME, &format!("{}:443", ips[0]), &[0; 8]);
-        assert_eq!(s.on_packet(quic, true), Verdict::Drop);
-    }
-
-    #[test]
-    fn quic_is_dropped_only_when_proxied() {
-        let s = shared(Profile { default_action: Action::Proxy("p".into()), ..Default::default() });
-        let mut wan = v4(UDP, ME, "1.2.3.4:443", &[0; 8]);
-        let mut lan = v4(UDP, ME, "192.168.1.5:443", &[0; 8]);
-        assert_eq!(s.on_packet(&mut wan, true), Verdict::Drop);
-        assert_eq!(s.on_packet(&mut lan, true), Verdict::Pass);
-    }
 
     #[test]
     fn chain_order() {
-        let s = shared(Profile::default());
+        let s = Shared::new(Compiled::new(Profile::default()).unwrap());
         let v = || vec!["a".to_string(), "b".into(), "c".into()];
         let lb = ChainKind::LoadBalancing;
         assert_eq!(s.order(v(), lb, None)[0], "a");
